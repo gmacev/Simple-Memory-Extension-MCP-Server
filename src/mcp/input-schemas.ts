@@ -136,8 +136,12 @@ export const toolInputSchemas = {
   ),
   memory_search: compileSchema(
     z.object({
-      query: z.string().min(1).max(10_000),
-      spaceIds: z.array(z.string()).max(100).optional(),
+      query: z.string().min(1).max(10_000).describe('Keep the query in its original language.'),
+      spaceIds: z
+        .array(z.string())
+        .max(100)
+        .optional()
+        .describe('Omit to search all readable spaces.'),
       states: z
         .array(z.enum(['active', 'archived']))
         .min(1)
@@ -148,9 +152,14 @@ export const toolInputSchemas = {
       minConfidence: z.number().min(0).max(1).optional(),
       minSalience: z.number().min(0).max(1).optional(),
       topK: z.number().int().min(1).max(50).optional(),
-      mode: z.enum(['auto', 'fast', 'quality', 'lexical', 'semantic']).optional(),
-      atTime: dateSchema.optional(),
-      validAt: dateSchema.optional(),
+      mode: z
+        .enum(['auto', 'fast', 'quality', 'lexical', 'semantic'])
+        .optional()
+        .describe(
+          'Auto is the default and reranks ambiguous matches when available. Fast skips reranking. Quality requests reranking. Lexical uses full text and semantic uses embeddings.',
+        ),
+      atTime: dateSchema.optional().describe('Select revisions recorded by this instant.'),
+      validAt: dateSchema.optional().describe('Filter by real-world validity at this instant.'),
       timeWindows: z
         .array(
           z
@@ -160,10 +169,13 @@ export const toolInputSchemas = {
             }),
         )
         .max(4)
-        .optional(),
-      expandRelations: z.boolean().optional(),
-      explain: z.boolean().optional(),
-      includeSourceMetadata: z.boolean().optional(),
+        .optional()
+        .describe(
+          'Specify event dates as UTC [start, end) windows. Pass [] to disable date inference. Check timeMatch.basis for content dates versus observation fallback.',
+        ),
+      expandRelations: z.boolean().optional().describe('Include related memories in recall.'),
+      explain: z.boolean().optional().describe('Include ranking and timing diagnostics.'),
+      includeSourceMetadata: z.boolean().optional().describe('Include extra metadata on sources.'),
     }),
   ),
   memory_archive: compileSchema(z.object({ memoryId: z.string().uuid() })),

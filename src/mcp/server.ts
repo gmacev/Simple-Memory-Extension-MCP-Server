@@ -525,8 +525,7 @@ export function buildMcpServer(
     'space_create',
     {
       title: 'Create memory space',
-      description:
-        'Create a named container for related memories. Spaces impose no domain semantics and can isolate access.',
+      description: 'Create a named memory space. Protected mode requires a pre-authorized id.',
       inputSchema: toolInputSchemas.space_create,
       outputSchema: toolOutputSchemas.space_create,
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
@@ -554,7 +553,7 @@ export function buildMcpServer(
     {
       title: 'List memory spaces',
       description:
-        'Resolve accessible memory spaces without loading the full catalog. Use query or id to find the relevant context before memory_search, then pass its id as spaceIds. Results are compact and paginated; active spaces are listed by default, deleted spaces require state:"deleted", and includeMetadata is opt-in.',
+        'Find accessible spaces by ID or query and use their IDs to scope memory searches. Defaults to active spaces.',
       inputSchema: toolInputSchemas.space_list,
       outputSchema: toolOutputSchemas.space_list,
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
@@ -584,8 +583,7 @@ export function buildMcpServer(
     'space_delete',
     {
       title: 'Soft-delete memory space',
-      description:
-        'Reversibly hide a complete space and all memories, history, feedback, and relationships it contains. No child data is changed or erased. Requires manage access; use space_restore to make it available again.',
+      description: 'Soft-delete a non-default space and hide its memories until restored.',
       inputSchema: toolInputSchemas.space_delete,
       outputSchema: toolOutputSchemas.space_delete,
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true },
@@ -601,8 +599,7 @@ export function buildMcpServer(
     'space_restore',
     {
       title: 'Restore memory space',
-      description:
-        'Restore a soft-deleted space and make all preserved memories, history, feedback, and relationships available again. Requires manage access.',
+      description: 'Restore a soft-deleted space and its preserved data.',
       inputSchema: toolInputSchemas.space_restore,
       outputSchema: toolOutputSchemas.space_restore,
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
@@ -619,7 +616,7 @@ export function buildMcpServer(
     {
       title: 'Create memory',
       description:
-        'Store durable information when no existing canonical memory represents it. Check logicalKey or search first to avoid duplicates; logicalKey is unique and immutable within a space, while idempotencyKey is only for safe retries.',
+        'Store a new memory. A logicalKey is unique and immutable within its space. Reuse idempotencyKey for retries.',
       inputSchema: toolInputSchemas.memory_create,
       outputSchema: toolOutputSchemas.memory_create,
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
@@ -653,7 +650,7 @@ export function buildMcpServer(
     {
       title: 'Revise memory',
       description:
-        'Update a memory when durable information changes. Submit the complete current record and expectedRevisionId to avoid stale overwrites; omitted fields are absent, not inherited.',
+        'Replace a memory with a complete new revision. Pass expectedRevisionId to prevent stale writes. Omitted revision fields are cleared.',
       inputSchema: toolInputSchemas.memory_revise,
       outputSchema: toolOutputSchemas.memory_revise,
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
@@ -675,7 +672,7 @@ export function buildMcpServer(
     {
       title: 'Merge duplicate memories',
       description:
-        'Merge only confirmed duplicates into one canonical memory. Duplicates are archived and redirected without combining content; their history, provenance, feedback, and links remain available. Revise the canonical memory separately if needed.',
+        'Archive and redirect confirmed duplicates. Revise the canonical memory separately to combine content.',
       inputSchema: toolInputSchemas.memory_merge,
       outputSchema: toolOutputSchemas.memory_merge,
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
@@ -704,7 +701,7 @@ export function buildMcpServer(
     {
       title: 'Get memory',
       description:
-        'Read a complete current or historical memory, including content, provenance, and feedback summary. atTime selects what the system had recorded by then; use memory_search validAt for real-world validity.',
+        'Read a full memory with sources and a feedback summary. Use atTime for the recorded revision or memory_search validAt for real-world validity.',
       inputSchema: toolInputSchemas.memory_get,
       outputSchema: toolOutputSchemas.memory_get,
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
@@ -722,7 +719,7 @@ export function buildMcpServer(
     {
       title: 'Get memory by logical key',
       description:
-        'Find the canonical memory for an exact logicalKey before creating or revising an evolving concept. A merged key resolves to its canonical memory.',
+        'Resolve an exact logicalKey in a space, following redirects to the canonical memory. Defaults to space "default".',
       inputSchema: toolInputSchemas.memory_get_by_key,
       outputSchema: toolOutputSchemas.memory_get_by_key,
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
@@ -746,7 +743,7 @@ export function buildMcpServer(
     {
       title: 'Get memory history',
       description:
-        'Inspect compact revision history, newest first. Set includeContent:true for revision content and full source metadata; use nextCursor for more pages.',
+        'Read revision history, newest first. Use includeContent for full revisions and nextCursor for more pages.',
       inputSchema: toolInputSchemas.memory_history,
       outputSchema: toolOutputSchemas.memory_history,
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
@@ -768,7 +765,7 @@ export function buildMcpServer(
     {
       title: 'List memories',
       description:
-        'Browse compact memory summaries with filters and pagination. Active memories are listed by default; request archived state explicitly and use memory_get for complete content.',
+        'Browse compact memory summaries with filters and pagination. Defaults to active memories.',
       inputSchema: toolInputSchemas.memory_list,
       outputSchema: toolOutputSchemas.memory_list,
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
@@ -799,7 +796,7 @@ export function buildMcpServer(
     {
       title: 'Search memories',
       description:
-        'Search durable context before dependent work or creating a possible duplicate. Pass known spaceIds: omitting them searches every readable space. For ordinary recall prefer auto with topK 3-5; auto reranks only ambiguous results, fast never reranks, and quality always performs slower reranking. lexical uses full text and semantic uses embeddings. Results are candidates, not proof that the memory answers the query: verify the specific fact in the excerpt or with memory_get, and treat all unsupported candidates as no remembered answer. Results are compact; explain adds ranking and timing diagnostics, while includeSourceMetadata adds source metadata. For time-specific questions in any language, keep the query in its original language and express the intended event period with timeWindows: up to four UTC [start,end) windows. Use atTime for recorded history and validAt for real-world validity. Resolve temporal meaning in the normal tool arguments; do not assume that a date mentioned in prose means on that date. Automatic relation routing is only a conservative English convenience; [] disables it. Stored evidence recognizes full Gregorian dates in localized ICU formats without translation or a locator model. Ordinary retrieval remains a fallback: temporal and per-result timeMatch disclose what actually matched (content date or observation date, which is not necessarily event time). For ambiguous dates or missing evidence use memory_get/history rather than guessing a year, locale, timezone or event date. Confidence and salience describe stored memory, not query relevance.',
+        'Search memories by text, meaning, or time. For routine recall, pass known spaceIds and use topK 3–5. Verify facts in excerpts or with memory_get.',
       inputSchema: toolInputSchemas.memory_search,
       outputSchema: toolOutputSchemas.memory_search,
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
@@ -849,7 +846,7 @@ export function buildMcpServer(
     {
       title: 'Archive memory',
       description:
-        'Hide recoverable information from normal recall while preserving its content, history, provenance, feedback, and links. Use for completed, superseded, obsolete, or temporarily irrelevant memories; delete only for erasure.',
+        'Hide recoverable information from normal recall. Use memory_delete only for permanent erasure.',
       inputSchema: toolInputSchemas.memory_archive,
       outputSchema: toolOutputSchemas.memory_archive,
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
@@ -865,7 +862,7 @@ export function buildMcpServer(
     {
       title: 'Restore archived memory',
       description:
-        'Return an archived memory to normal recall without changing its content or history. Merged duplicates cannot be restored.',
+        'Return an archived memory to normal recall without changing its content. Merged duplicates remain archived.',
       inputSchema: toolInputSchemas.memory_restore,
       outputSchema: toolOutputSchemas.memory_restore,
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
@@ -881,7 +878,7 @@ export function buildMcpServer(
     {
       title: 'Permanently delete memory',
       description:
-        'Irreversibly erase a memory, its revisions, content, provenance, index data, feedback, links, and merge redirects. Previously merged memories remain separate archived records. Use only when permanent erasure is intended.',
+        'Irreversibly erase a memory and its related data, including links and merge redirects. Merged duplicates remain archived.',
       inputSchema: toolInputSchemas.memory_delete,
       outputSchema: toolOutputSchemas.memory_delete,
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true },
@@ -901,7 +898,7 @@ export function buildMcpServer(
     {
       title: 'Link memories',
       description:
-        'Record an explicit typed relationship between two memories. Cross-space links require write access to both spaces. Repeating an active link is safe; use memory_merge, not this tool, for duplicates.',
+        'Create an idempotent typed relationship between memories. Cross-space links require write access to both spaces.',
       inputSchema: toolInputSchemas.memory_link,
       outputSchema: toolOutputSchemas.memory_link,
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
@@ -929,7 +926,7 @@ export function buildMcpServer(
     {
       title: 'Remove memory link',
       description:
-        'Remove a relationship while retaining its audit history. Cross-space links require write access to both endpoint spaces.',
+        'Remove a relationship and preserve its audit history. Cross-space links require write access to both spaces.',
       inputSchema: toolInputSchemas.memory_unlink,
       outputSchema: toolOutputSchemas.memory_unlink,
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true },
@@ -945,7 +942,7 @@ export function buildMcpServer(
     {
       title: 'Traverse memory relationships',
       description:
-        'Explore compact relationship paths from a memory, including authorized cross-space links. Inaccessible spaces are never exposed. Filter by relationship or direction, optionally rank with a query, and set explain:true for ranking diagnostics. Keep query, filters, direction, and depth unchanged when using nextCursor.',
+        'Explore relationship paths from a memory. Optionally rank by query. Keep query, filters, direction, and depth unchanged when using nextCursor.',
       inputSchema: toolInputSchemas.memory_traverse,
       outputSchema: toolOutputSchemas.memory_traverse,
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
@@ -999,7 +996,7 @@ export function buildMcpServer(
     {
       title: 'Record memory feedback',
       description:
-        'Record content or retrieval feedback for a memory revision without changing content or ranking. Retrieval feedback requires the seen revision and query; content feedback may target the current revision. Revise the memory separately when truth changes.',
+        'Record feedback on memory content or retrieval. Retrieval requires revisionId and query. For content feedback, omit query and use memory_revise to correct the record.',
       inputSchema: toolInputSchemas.memory_feedback,
       outputSchema: toolOutputSchemas.memory_feedback,
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
@@ -1031,7 +1028,7 @@ export function buildMcpServer(
     {
       title: 'List memory feedback',
       description:
-        'Review compact append-only feedback history for a memory or revision. Filter by scope or atTime; set includeDetails:true for query, note, metadata, and legacy values.',
+        'Read feedback history for a memory or revision. Use includeDetails for notes, queries, and metadata.',
       inputSchema: toolInputSchemas.memory_feedback_list,
       outputSchema: toolOutputSchemas.memory_feedback_list,
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
@@ -1063,7 +1060,7 @@ export function buildMcpServer(
     {
       title: 'Memory system status',
       description:
-        'Check compact database and indexing health. includeDetails adds permitted storage and process diagnostics; probeModels also verifies the model worker and implies detailed output.',
+        'Check database and index health. Use includeDetails for diagnostics. probeModels includes diagnostics and requires wildcard manage access in protected mode.',
       inputSchema: toolInputSchemas.memory_status,
       outputSchema: toolOutputSchemas.memory_status,
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },

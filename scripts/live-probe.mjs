@@ -210,7 +210,7 @@ async function run() {
   const deleteTool = tools.tools.find((tool) => tool.name === 'memory_delete');
   assert(
     archiveTool?.description?.includes('recoverable information') &&
-      archiveTool.description.includes('delete only for erasure'),
+      archiveTool.description.includes('memory_delete only for permanent erasure'),
     'archive description should distinguish recoverable retention from permanent deletion',
   );
   assert(

@@ -18,7 +18,7 @@ interface FieldText {
   text: string;
 }
 
-function flatten(value: JsonValue, path = '$'): FieldText[] {
+export function flatten(value: JsonValue, path = '$'): FieldText[] {
   if (value === null) return [{ path, text: 'null' }];
   if (typeof value !== 'object') return [{ path, text: String(value) }];
   if (Array.isArray(value)) {

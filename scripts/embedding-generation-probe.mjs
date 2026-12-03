@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { deepEqual } from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -97,6 +98,11 @@ function createV6Fixture(databasePath) {
      ) VALUES (?, ?, ?, ?, ?, ?, 'ready')`,
   );
   insertMemory.run('active-memory', 'active-space', 'active', 'active-r2', timestamp, timestamp);
+  database
+    .prepare(
+      'INSERT INTO memory_state_events(id, memory_id, event_number, state, recorded_at) VALUES (?, ?, 1, ?, ?)',
+    )
+    .run('active-init', 'active-memory', 'active', timestamp);
   insertMemory.run(
     'archived-memory',
     'active-space',
@@ -168,12 +174,30 @@ function run() {
   let store = new MemoryStore(config, logger);
   const migration = store.migrationStatus();
   assert(
-    migration.fromVersion === 6 && migration.toVersion === 12,
-    'v6 should migrate through v12',
+    migration.fromVersion === 6 && migration.toVersion === 13,
+    'v6 should migrate through v13',
   );
   assert(
     migration.backupPath && existsSync(migration.backupPath),
     'migration should create a backup',
+  );
+  deepEqual(
+    store
+      .phraseCandidates('fixture', { spaceIds: ['active-space'] }, 5)
+      .map((hit) => hit.revisionId),
+    ['active-r2'],
+    'phrase candidates must be backfilled for existing memories',
+  );
+  deepEqual(
+    store
+      .phraseCandidates(
+        'fixture',
+        { atTime: '2026-01-01T12:00:00.000Z', spaceIds: ['active-space'] },
+        5,
+      )
+      .map((hit) => hit.revisionId),
+    ['active-r1'],
+    'historical lookup must find the backed historical revision',
   );
   assert(
     JSON.stringify(store.linkSpaceIds('legacy-link')) ===

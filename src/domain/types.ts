@@ -290,12 +290,13 @@ export interface SearchOptions {
   minConfidence?: number;
   minSalience?: number;
   topK?: number;
-  mode?: 'auto' | 'fast' | 'quality' | 'lexical' | 'semantic';
+  mode?: 'auto' | 'fast' | 'quality' | 'lexical' | 'semantic' | 'phrase';
   atTime?: string;
   validAt?: string;
   timeWindows?: TimeWindow[];
   expandRelations?: boolean;
   includeSourceMetadata?: boolean;
+  includeMatch?: boolean;
   relationSpaceIds?: string[];
 }
 
@@ -314,6 +315,7 @@ export interface SearchResult {
   memory: MemorySearchRecord;
   excerpt: string;
   segmentPath: string;
+  passageRef?: string;
   score: SearchScoreExplanation;
 }
 

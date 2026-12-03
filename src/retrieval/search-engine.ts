@@ -12,9 +12,11 @@ import type {
 import type { Logger } from '../logger.js';
 import type { ModelClient } from '../models/model-client.js';
 import type { MemoryStore, RankedSegment } from '../storage/memory-store.js';
+import { passageRef } from './passage-ref.js';
 import { datedExcerpt, queryTimeWindows, recordedSnapshotTime } from './temporal.js';
 
 interface FusedCandidate {
+  indexedSegment?: RankedSegment;
   temporalPassage?: boolean;
   memoryId: string;
   revisionId: string;
@@ -136,6 +138,7 @@ function addRanking(
         if (segment.timeMatch) score.timeMatch = segment.timeMatch;
       }
       candidates.set(segment.memoryId, {
+        ...(source === 'lexical' || source === 'semantic' ? { indexedSegment: segment } : {}),
         memoryId: segment.memoryId,
         revisionId: segment.revisionId,
         excerpt:
@@ -162,6 +165,7 @@ function addRanking(
       if (segment.timeMatch) existing.score.timeMatch = segment.timeMatch;
     }
     if (source === 'exact' || source === 'temporal') {
+      delete existing.indexedSegment;
       if (source === 'temporal' && alreadyAligned.has(segment.memoryId)) {
         if (segment.timeMatch)
           existing.excerpt = datedExcerpt(existing.excerpt, segment.timeMatch, EXCERPT_LIMIT);
@@ -187,6 +191,7 @@ function addRanking(
     const currentRank =
       source === 'lexical' ? existing.score.lexicalRank : existing.score.semanticRank;
     if (currentRank === rank) {
+      existing.indexedSegment = segment;
       existing.excerpt = segment.text;
       existing.path = segment.path;
       existing.revisionId = segment.revisionId;
@@ -278,6 +283,8 @@ export class SearchEngine {
 
   public async search(options: SearchOptions): Promise<SearchResponse> {
     const started = performance.now();
+    const phrase = options.mode === 'phrase';
+    if (phrase) options = { ...options, timeWindows: [], expandRelations: false };
     const inferredAtTime =
       options.atTime === undefined && options.timeWindows === undefined
         ? recordedSnapshotTime(options.query)
@@ -324,11 +331,13 @@ export class SearchEngine {
     let degradationReason: string | undefined;
     const stages: SearchStageTimings = {};
     const exactStarted = performance.now();
-    addRanking(
-      fused,
-      this.store.exactCandidates(options.query, filters, Math.min(topK * 2, 50)),
-      'exact',
-    );
+    if (!phrase) {
+      addRanking(
+        fused,
+        this.store.exactCandidates(options.query, filters, Math.min(topK * 2, 50)),
+        'exact',
+      );
+    }
     stages.exactMs = roundStageMs(performance.now() - exactStarted);
 
     // An exact key, ID, or title identifies its result without embedding or
@@ -368,7 +377,7 @@ export class SearchEngine {
     }
 
     const semanticCandidates =
-      mode === 'lexical'
+      mode === 'lexical' || phrase
         ? null
         : (async () => {
             if (!this.config.modelsEnabled || !this.store.vectorAvailable) {
@@ -403,7 +412,9 @@ export class SearchEngine {
       const lexicalStarted = performance.now();
       addRanking(
         fused,
-        this.store.lexicalCandidates(options.query, filters, this.config.lexicalCandidates),
+        phrase
+          ? this.store.phraseCandidates(options.query, filters, topK)
+          : this.store.lexicalCandidates(options.query, filters, this.config.lexicalCandidates),
         'lexical',
       );
       stages.lexicalMs = roundStageMs(performance.now() - lexicalStarted);
@@ -523,8 +534,17 @@ export class SearchEngine {
 
     const results: SearchResult[] = ordered.slice(0, topK).map((candidate) => ({
       memory: candidate.record,
-      excerpt: contextualExcerpt(candidate),
+      excerpt: phrase ? candidate.excerpt.slice(0, EXCERPT_LIMIT) : contextualExcerpt(candidate),
       segmentPath: candidate.path,
+      ...(options.includeMatch && !phrase && candidate.indexedSegment && !candidate.temporalPassage
+        ? {
+            passageRef: passageRef(
+              candidate.indexedSegment.segmentId,
+              candidate.path,
+              candidate.indexedSegment.text,
+            ),
+          }
+        : {}),
       score: candidate.score,
     }));
     const response: SearchResponse = {

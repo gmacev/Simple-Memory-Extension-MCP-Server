@@ -1,1 +1,1 @@
-export const SIMPLE_MEMORY_VERSION = '3.13.2';
+export const SIMPLE_MEMORY_VERSION = '3.14.0';

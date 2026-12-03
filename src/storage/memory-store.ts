@@ -44,8 +44,9 @@ import type {
   SpaceState,
   TimeWindow,
 } from '../domain/types.js';
-import { searchableProjection } from '../indexing/projector.js';
+import { flatten, searchableProjection } from '../indexing/projector.js';
 import type { Logger } from '../logger.js';
+import { passageRef } from '../retrieval/passage-ref.js';
 import { passageText, segmentTimes } from '../retrieval/temporal.js';
 import { compileSchema } from '../validation.js';
 import { applyMigrations, type MigrationStatus } from './migrations/index.js';
@@ -1444,6 +1445,27 @@ export class MemoryStore {
     return this.memoryFromRows(memory, revision, state, options.atTime);
   }
 
+  public readIndexedPassage(
+    memoryId: string,
+    revisionId: string,
+    ref: string,
+  ): { path: string; text: string } {
+    const ordinal = ref.split(':', 1)[0];
+    const id = `${revisionId}:${ordinal}`;
+    const row = this.getRow(
+      'SELECT path, text FROM memory_segments WHERE id = ? AND memory_id = ? AND revision_id = ?',
+      id,
+      memoryId,
+      revisionId,
+    );
+    const path = String(row?.path ?? '');
+    const text = String(row?.text ?? '');
+    if (!row || passageRef(id, path, text) !== ref) {
+      throw new Error('Matched passage is unavailable. Search again to obtain a new reference.');
+    }
+    return { path, text };
+  }
+
   public getMemoryByLogicalKey(
     spaceId: string,
     logicalKeyInput: string,
@@ -2402,6 +2424,60 @@ export class MemoryStore {
         rankValue: Number(row.rank_value),
       };
     });
+  }
+
+  public phraseCandidates(
+    query: string,
+    filters: CandidateFilters,
+    limit: number,
+  ): RankedSegment[] {
+    const phrase = query.trim().replace(/^"([^"]+)"$/u, '$1');
+    if (!phrase) return [];
+    const pattern = new RegExp(phrase.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&'), 'iu');
+    const candidates = this.candidateClauses(filters);
+    // Restrict the prefilter to ASCII trigrams. JavaScript's Unicode case folding
+    // also matches long s and Kelvin sign against ASCII s and k, respectively.
+    const grams = [
+      ...new Set(
+        Array.from(phrase.matchAll(/(?=([A-JL-RT-Za-jl-rt-z0-9]{3}))/gu), (match) =>
+          match[1]?.toLowerCase(),
+        ).filter((gram): gram is string => gram !== undefined),
+      ),
+    ];
+    const prefilter = [...new Set([...grams.slice(0, 3), ...grams.slice(-3)])]
+      .map((gram) => `"${gram}"`)
+      .join(' AND ');
+    const phraseFilter = prefilter
+      ? `AND r.id IN (
+      SELECT d.revision_id FROM memory_phrase_fts f
+      JOIN memory_phrase_documents d ON d.id = f.rowid WHERE memory_phrase_fts MATCH ?
+    )`
+      : '';
+    const rows = this.prepare(
+      `SELECT m.id AS memory_id, r.id AS revision_id, r.content_json, r.searchable_text
+         FROM memories m JOIN memory_revisions r ON r.memory_id = m.id
+         WHERE ${candidates.sql} ${phraseFilter} ORDER BY r.recorded_at DESC, r.id`,
+    ).iterate(...candidates.parameters, ...(prefilter ? [prefilter] : []));
+    const matches: RankedSegment[] = [];
+    for (const raw of rows) {
+      const row = raw as Row;
+      if (!pattern.test(String(row.searchable_text))) continue;
+      for (const field of flatten(parseJsonValue(String(row.content_json)))) {
+        const index = field.text.search(pattern);
+        if (index < 0) continue;
+        matches.push({
+          segmentId: `${String(row.revision_id)}:${field.path}`,
+          memoryId: String(row.memory_id),
+          revisionId: String(row.revision_id),
+          path: field.path,
+          text: field.text.slice(Math.max(0, index - 180), index + Math.max(phrase.length, 450)),
+          rankValue: matches.length,
+        });
+        break;
+      }
+      if (matches.length >= limit) break;
+    }
+    return matches;
   }
 
   public semanticCandidates(

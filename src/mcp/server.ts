@@ -27,6 +27,7 @@ import type {
 } from '../domain/types.js';
 import { compileSchema } from '../validation.js';
 import { SIMPLE_MEMORY_VERSION } from '../version.js';
+import { evidenceWindow, matchedEvidenceWindow } from './evidence-window.js';
 import { type MemoryInputArguments, toolInputSchemas } from './input-schemas.js';
 import { toolOutputSchemas } from './output-schemas.js';
 export const mcpToolAccessLevels = {
@@ -38,6 +39,7 @@ export const mcpToolAccessLevels = {
   memory_revise: 'write',
   memory_merge: 'manage',
   memory_get: 'read',
+  memory_read_evidence: 'read',
   memory_get_by_key: 'read',
   memory_history: 'read',
   memory_list: 'read',
@@ -370,10 +372,10 @@ function compactExcerpt(excerpt: string, memory: MemorySearchRecord): string {
 
 function compactSearch(
   response: SearchResponse,
-  options: { explain: boolean; includeSourceMetadata: boolean },
+  options: { explain: boolean; includeEvidence: boolean; includeSourceMetadata: boolean },
 ): JsonValue {
   const payload: JsonObject = {
-    results: response.results.map(({ memory, excerpt, segmentPath, score }) => {
+    results: response.results.map(({ memory, excerpt, segmentPath, passageRef, score }) => {
       const item: JsonObject = {
         id: memory.id,
         revisionId: memory.revision.id,
@@ -392,10 +394,9 @@ function compactSearch(
       if (memory.revision.kind !== null) item.kind = memory.revision.kind;
       if (memory.revision.tags.length > 0) item.tags = memory.revision.tags;
       if (score.timeMatch) item.timeMatch = asJson(score.timeMatch);
-      if (options.explain) {
-        item.segmentPath = segmentPath;
-        item.score = asJson(score);
-      }
+      if (options.explain || options.includeEvidence) item.segmentPath = segmentPath;
+      if (passageRef !== undefined) item.passageRef = passageRef;
+      if (options.explain) item.score = asJson(score);
       if (memory.revision.salience !== null) item.salience = memory.revision.salience;
       if (memory.revision.confidence !== null) item.confidence = memory.revision.confidence;
       if (memory.revision.observedAt !== null) item.observedAt = memory.revision.observedAt;
@@ -715,6 +716,38 @@ export function buildMcpServer(
   );
 
   server.registerTool(
+    'memory_read_evidence',
+    {
+      title: 'Read an evidence window',
+      description:
+        'Read a bounded evidence window at the requested revision. Pass passageRef to open the indexed match, or pass a field path and optional literal anchor. Pass end as offset to read more.',
+      inputSchema: toolInputSchemas.memory_read_evidence,
+      outputSchema: toolOutputSchemas.memory_read_evidence,
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
+    },
+    async ({ memoryId, revisionId, path, passageRef, anchor, offset, maxChars }) => {
+      requireMemory(context, memoryId, 'read');
+      const memory = service.getMemory(memoryId, revisionId ? { revisionId } : {});
+      if (passageRef !== undefined) {
+        const segment = service.readIndexedPassage(memoryId, memory.revision.id, passageRef);
+        return result({
+          memoryId,
+          revisionId: memory.revision.id,
+          path: segment.path,
+          ...matchedEvidenceWindow(memory.revision, segment, offset, maxChars),
+        });
+      }
+      if (path === undefined) throw new Error('A field path is required');
+      return result({
+        memoryId,
+        revisionId: memory.revision.id,
+        path,
+        ...evidenceWindow(memory.revision, { path, anchor, offset, maxChars }),
+      });
+    },
+  );
+
+  server.registerTool(
     'memory_get_by_key',
     {
       title: 'Get memory by logical key',
@@ -796,7 +829,7 @@ export function buildMcpServer(
     {
       title: 'Search memories',
       description:
-        'Search memories by text, meaning, or time. For routine recall, pass known spaceIds and use topK 3–5. Verify facts in excerpts or with memory_get.',
+        'Search memories by text, meaning, or time. For a known label, error message, or quotation, use mode "phrase" to find the literal wording in original memory content. For routine recall, pass known spaceIds and use topK 3–5. Verify facts in excerpts or with memory_get.',
       inputSchema: toolInputSchemas.memory_search,
       outputSchema: toolOutputSchemas.memory_search,
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
@@ -830,11 +863,13 @@ export function buildMcpServer(
         ...(args.includeSourceMetadata !== undefined
           ? { includeSourceMetadata: args.includeSourceMetadata }
           : {}),
+        ...(args.includeMatch ? { includeMatch: true } : {}),
       };
       const response = await service.search(searchOptions);
       return result(
         compactSearch(response, {
           explain: args.explain ?? false,
+          includeEvidence: args.includeEvidence ?? false,
           includeSourceMetadata: args.includeSourceMetadata ?? false,
         }),
       );

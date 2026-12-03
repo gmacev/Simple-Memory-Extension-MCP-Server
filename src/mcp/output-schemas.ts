@@ -193,6 +193,7 @@ const searchResultOutputSchema = z
     kind: z.string().optional(),
     tags: z.array(z.string()).optional(),
     segmentPath: z.string().optional(),
+    passageRef: z.string().optional(),
     score: searchScoreOutputSchema.optional(),
     timeMatch: z
       .object({
@@ -358,6 +359,19 @@ export const toolOutputSchemas = {
       .strict(),
   ),
   memory_get: completeMemoryOutputSchema,
+  memory_read_evidence: z
+    .object({
+      memoryId: uuidSchema,
+      revisionId: uuidSchema,
+      path: z.string(),
+      text: z.string(),
+      start: z.number().int().nonnegative(),
+      end: z.number().int().nonnegative(),
+      totalChars: z.number().int().nonnegative(),
+      anchorMatched: z.boolean().optional(),
+      source: z.enum(['original', 'indexed']).optional(),
+    })
+    .strict(),
   memory_get_by_key: z
     .object({
       redirectedFromMemoryId: uuidSchema.optional(),
@@ -388,7 +402,7 @@ export const toolOutputSchemas = {
       results: z.array(searchResultOutputSchema),
       degraded: z.literal(true).optional(),
       degradationReason: z.string().optional(),
-      mode: z.enum(['auto', 'fast', 'quality', 'lexical', 'semantic']).optional(),
+      mode: z.enum(['auto', 'fast', 'quality', 'lexical', 'semantic', 'phrase']).optional(),
       timingMs: z.number().nonnegative().optional(),
       stageTimings: z
         .object({

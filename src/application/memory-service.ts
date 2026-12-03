@@ -176,6 +176,10 @@ export class MemoryService {
     return this.store.getMemoryByLogicalKey(spaceId, logicalKey, atTime);
   }
 
+  public readIndexedPassage(memoryId: string, revisionId: string, ref: string) {
+    return this.store.readIndexedPassage(memoryId, revisionId, ref);
+  }
+
   public getHistory(memoryId: string): ReturnType<MemoryStore['getHistory']> {
     return this.store.getHistory(memoryId);
   }

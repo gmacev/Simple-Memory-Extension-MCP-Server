@@ -108,6 +108,44 @@ export const toolInputSchemas = {
       atTime: dateSchema.optional(),
     }),
   ),
+  memory_read_evidence: compileSchema(
+    z
+      .object({
+        memoryId: z.string().uuid(),
+        revisionId: z.string().uuid().optional(),
+        path: z
+          .string()
+          .min(1)
+          .max(10_000)
+          .optional()
+          .describe('Use segmentPath from search, or $ for text content.'),
+        passageRef: z
+          .string()
+          .regex(/^\d{1,15}:[a-f0-9]{64}$/u)
+          .optional()
+          .describe('Copy from memory_search with includeMatch; pass the result revisionId too.'),
+        anchor: z
+          .string()
+          .min(1)
+          .max(128)
+          .optional()
+          .describe('A short literal to center the read on.'),
+        offset: z.number().int().min(0).optional().describe('Resume at end from a previous read.'),
+        maxChars: z.number().int().min(128).max(6_000).optional(),
+      })
+      .refine(({ anchor, offset }) => anchor === undefined || offset === undefined, {
+        message: 'Specify either anchor or offset',
+      })
+      .refine(
+        ({ path, passageRef, revisionId, anchor }) =>
+          passageRef === undefined
+            ? path !== undefined
+            : path === undefined && revisionId !== undefined && anchor === undefined,
+        {
+          message: 'Specify a field path, or a passageRef with revisionId and no path or anchor',
+        },
+      ),
+  ),
   memory_get_by_key: compileSchema(
     z.object({
       spaceId: z.string().min(1).max(200).optional(),
@@ -153,10 +191,10 @@ export const toolInputSchemas = {
       minSalience: z.number().min(0).max(1).optional(),
       topK: z.number().int().min(1).max(50).optional(),
       mode: z
-        .enum(['auto', 'fast', 'quality', 'lexical', 'semantic'])
+        .enum(['auto', 'fast', 'quality', 'lexical', 'semantic', 'phrase'])
         .optional()
         .describe(
-          'Auto is the default and reranks ambiguous matches when available. Fast skips reranking. Quality requests reranking. Lexical uses full text and semantic uses embeddings.',
+          'Auto reranks ambiguous matches when available. Fast skips reranking. Quality requests reranking. Lexical searches words, semantic uses embeddings, and phrase matches literal text in original memory content.',
         ),
       atTime: dateSchema.optional().describe('Select revisions recorded by this instant.'),
       validAt: dateSchema.optional().describe('Filter by real-world validity at this instant.'),
@@ -175,6 +213,14 @@ export const toolInputSchemas = {
         ),
       expandRelations: z.boolean().optional().describe('Include related memories in recall.'),
       explain: z.boolean().optional().describe('Include ranking and timing diagnostics.'),
+      includeEvidence: z
+        .boolean()
+        .optional()
+        .describe('Include segmentPath for bounded evidence reads.'),
+      includeMatch: z
+        .boolean()
+        .optional()
+        .describe('Include passageRef for opening the indexed match when available.'),
       includeSourceMetadata: z.boolean().optional().describe('Include extra metadata on sources.'),
     }),
   ),

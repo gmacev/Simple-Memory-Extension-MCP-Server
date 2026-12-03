@@ -6,6 +6,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/client';
 import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
+import Database from 'better-sqlite3';
 import * as z from 'zod/v4';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -99,7 +100,7 @@ try {
   await client.connect(transport);
   const listed = await client.listTools(undefined, { cacheMode: 'refresh' });
   advertisedTools = new Map(listed.tools.map((tool) => [tool.name, tool]));
-  assert.equal(advertisedTools.size, 21, 'all Simple Memory tools must be advertised');
+  assert.equal(advertisedTools.size, 22, 'all Simple Memory tools must be advertised');
   for (const tool of advertisedTools.values()) {
     assert(tool.outputSchema, `${tool.name} must advertise outputSchema`);
     assert.equal(
@@ -200,6 +201,169 @@ try {
     { owner: 'probe', nested: { retained: ['yes'] } },
     'arbitrarily nested metadata must remain lossless',
   );
+  const historicalEvidence = await call('memory_read_evidence', {
+    memoryId: canonical.id,
+    revisionId: canonical.revisionId,
+    path: 'sources/0/metadata/phase',
+  });
+  assert.equal(historicalEvidence.text, '1');
+  assert.equal(historicalEvidence.revisionId, canonical.revisionId);
+
+  const evidenceText = `${'a'.repeat(127)}🧭${'b'.repeat(200)}\nField: Approval (current)\n${'c'.repeat(200)}`;
+  const evidenceRecord = await call('memory_create', {
+    spaceId: space.id,
+    content: { 'field/name~': evidenceText },
+  });
+  const evidenceRequest = { memoryId: evidenceRecord.id, path: '$/field~1name~0', maxChars: 128 };
+  const firstEvidence = await call('memory_read_evidence', evidenceRequest);
+  assert.equal(firstEvidence.end, 127, 'a page must not cut a surrogate pair');
+  const nextEvidence = await call('memory_read_evidence', {
+    ...evidenceRequest,
+    offset: firstEvidence.end,
+  });
+  assert(nextEvidence.text.startsWith('🧭'), 'resuming must retain the whole character');
+  const anchoredEvidence = await call('memory_read_evidence', {
+    ...evidenceRequest,
+    anchor: 'approval (current)',
+  });
+  assert.equal(anchoredEvidence.anchorMatched, true);
+  assert(anchoredEvidence.text.includes('Field: Approval (current)'));
+  assert.equal(
+    anchoredEvidence.text,
+    evidenceText.slice(anchoredEvidence.start, anchoredEvidence.end),
+  );
+  assert.equal(anchoredEvidence.totalChars, evidenceText.length);
+  await call('memory_create', {
+    spaceId: space.id,
+    content: 'Approval failed before the current approval rule was changed to automatic.',
+  });
+  const phraseSearch = await call('memory_search', {
+    query: 'Approval (current)',
+    spaceIds: [space.id],
+    mode: 'phrase',
+    explain: true,
+  });
+  assert.equal(phraseSearch.mode, 'phrase');
+  assert.deepEqual(
+    phraseSearch.results.map(({ id }) => id),
+    [evidenceRecord.id],
+  );
+  assert.match(phraseSearch.results[0].excerpt, /Approval \(current\)/u);
+  const transcript = await call('memory_create', {
+    spaceId: space.id,
+    content: `${'Navigation control\n'.repeat(280)}Batch handoff approved\nReturn to dashboard`,
+  });
+  const phraseFromOriginal = await call('memory_search', {
+    query: 'Batch handoff approved',
+    spaceIds: [space.id],
+    mode: 'phrase',
+    includeEvidence: true,
+  });
+  assert.equal(phraseFromOriginal.results[0]?.id, transcript.id);
+  assert.equal(phraseFromOriginal.results[0]?.segmentPath, '$');
+  assert.match(
+    phraseFromOriginal.results[0].excerpt,
+    /Batch handoff approved\nReturn to dashboard/u,
+  );
+  const deepField = `${'Routine inspection records. '.repeat(185)}\n\n${'Switch the transfer route before signoff. '.repeat(55)}\nDeep record dispatch code NQ-704.`;
+  const deepRecord = await call('memory_create', {
+    spaceId: space.id,
+    content: { guide: deepField },
+  });
+  const passageSearch = await call('memory_search', {
+    query: 'transfer route signoff',
+    spaceIds: [space.id],
+    mode: 'lexical',
+    topK: 5,
+    includeMatch: true,
+  });
+  const matched = passageSearch.results.find((hit) => hit.id === deepRecord.id);
+  assert(matched?.passageRef, 'an indexed match must expose a passage reference on request');
+  assert(
+    !matched.excerpt.includes('NQ-704'),
+    'the default excerpt must leave the fixture code beyond its boundary',
+  );
+  const opened = await call('memory_read_evidence', {
+    memoryId: matched.id,
+    revisionId: matched.revisionId,
+    passageRef: matched.passageRef,
+  });
+  assert.equal(opened.source, 'original');
+  assert(opened.text.includes('NQ-704'));
+  assert.equal(opened.text, deepField.slice(opened.start, opened.end));
+  const badRef = await client.callTool({
+    name: 'memory_read_evidence',
+    arguments: {
+      memoryId: matched.id,
+      revisionId: matched.revisionId,
+      passageRef: `${matched.passageRef.split(':')[0]}:${'0'.repeat(64)}`,
+    },
+  });
+  assert.equal(badRef.isError, true, 'a stale or modified reference must fail');
+
+  const disjointField = `Signal ALFA-291.\n${'Unpunctuated detail\n'.repeat(250)}Signal BETA-932.`;
+  const disjointRecord = await call('memory_create', { spaceId: space.id, content: disjointField });
+  const disjointSearch = await call('memory_search', {
+    query: 'ALFA-291 BETA-932',
+    spaceIds: [space.id],
+    mode: 'lexical',
+    topK: 5,
+    includeMatch: true,
+  });
+  const disjointMatch = disjointSearch.results.find((hit) => hit.id === disjointRecord.id);
+  assert(disjointMatch?.passageRef);
+  const disjointRead = await call('memory_read_evidence', {
+    memoryId: disjointMatch.id,
+    revisionId: disjointMatch.revisionId,
+    passageRef: disjointMatch.passageRef,
+  });
+  assert.equal(disjointRead.source, 'indexed');
+  assert.equal(disjointRead.text, 'Signal ALFA-291. Signal BETA-932.');
+  const phraseFixture = await call('memory_create', {
+    spaceId: space.id,
+    content: 'Result: Kilo ſample — XQZ98438.',
+  });
+  const findPhrase = (query, states) =>
+    call('memory_search', {
+      query,
+      spaceIds: [space.id],
+      mode: 'phrase',
+      ...(states ? { states } : {}),
+    });
+  assert.equal((await findPhrase('kilo sample')).results[0]?.id, phraseFixture.id);
+  assert.equal((await findPhrase('xqz98438')).results[0]?.id, phraseFixture.id);
+  const changedPhrase = await call('memory_revise', {
+    memoryId: phraseFixture.id,
+    expectedRevisionId: phraseFixture.revisionId,
+    content: 'The current value is JVD73156.',
+  });
+  assert.deepEqual((await findPhrase('xqz98438')).results, []);
+  assert.equal((await findPhrase('jvd73156')).results[0]?.revisionId, changedPhrase.revisionId);
+  await call('memory_archive', { memoryId: phraseFixture.id });
+  assert.deepEqual((await findPhrase('jvd73156')).results, []);
+  assert.equal((await findPhrase('jvd73156', ['archived'])).results[0]?.id, phraseFixture.id);
+  await call('memory_delete', { memoryId: phraseFixture.id });
+  const phraseDatabase = new Database(path.join(dataRoot, 'memory.db'), { readonly: true });
+  try {
+    assert.equal(
+      phraseDatabase
+        .prepare(
+          "SELECT count(*) AS count FROM memory_phrase_fts WHERE memory_phrase_fts MATCH 'xqz OR jvd'",
+        )
+        .get().count,
+      0,
+    );
+    assert.equal(
+      phraseDatabase
+        .prepare(
+          'SELECT count(*) AS count FROM memory_phrase_documents WHERE revision_id IN (?, ?)',
+        )
+        .get(phraseFixture.revisionId, changedPhrase.revisionId).count,
+      0,
+    );
+  } finally {
+    phraseDatabase.close();
+  }
   const historySummary = await call('memory_history', {
     memoryId: canonical.id,
     limit: 1,
@@ -221,6 +385,22 @@ try {
   assert.equal(compactSearch.mode, undefined, 'ordinary search must omit diagnostics');
   assert.equal(compactSearch.timingMs, undefined, 'ordinary search must omit timing');
   assert.equal(compactSearch.stageTimings, undefined, 'ordinary search must omit stage timings');
+  const searchWithEvidence = await call('memory_search', {
+    query: 'STRUCTURED-OUTPUT-PROBE',
+    spaceIds: [space.id],
+    mode: 'lexical',
+    topK: 2,
+    includeEvidence: true,
+  });
+  assert(searchWithEvidence.results[0]?.segmentPath);
+  assert.deepEqual(
+    {
+      ...searchWithEvidence,
+      results: searchWithEvidence.results.map(({ segmentPath, ...item }) => item),
+    },
+    compactSearch,
+    'evidence opt-in must only add the field pointer',
+  );
   assert.equal(
     compactSearch.results[0]?.score,
     undefined,

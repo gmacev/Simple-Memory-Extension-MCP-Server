@@ -334,6 +334,9 @@ async function main() {
       '--no-dev',
     ]);
     installPreferredTorchBackend(uv);
+    run('Defer unused Python model imports', pythonExecutablePath(), [
+      path.join(root, 'python', 'optimize_imports.py'),
+    ]);
     heading('Clear generated server output');
     rmSync(path.join(root, 'dist'), {
       recursive: true,

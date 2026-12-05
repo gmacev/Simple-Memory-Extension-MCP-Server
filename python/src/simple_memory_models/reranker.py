@@ -7,6 +7,8 @@ import torch
 from transformers import AutoConfig, AutoModelForSequenceClassification, PreTrainedTokenizerFast
 from transformers.utils import cached_file
 
+from .model_cache import TRANSFORMERS_CACHE, has_cached_files
+
 
 class Reranker:
     def __init__(
@@ -19,6 +21,16 @@ class Reranker:
     ) -> None:
         self.device = device
         self.batch_size = batch_size
+        # Intel macOS uses the published ONNX export because its PyTorch 2.2
+        # cannot import the ModernBERT classifier under Python 3.12.
+        self.onnx = sys.platform == "darwin" and platform.machine() == "x86_64"
+        weights_file = "onnx/model.onnx" if self.onnx else "model.safetensors"
+        local_files_only = local_files_only or has_cached_files(
+            model_id,
+            revision,
+            ("config.json", "tokenizer.json", weights_file),
+            cache_dir=TRANSFORMERS_CACHE,
+        )
         pretrained = {"revision": revision, "local_files_only": local_files_only}
         config = AutoConfig.from_pretrained(model_id, **pretrained)
         if config.num_labels != 1:
@@ -37,13 +49,10 @@ class Reranker:
         )
         self.tokenizer.pad_token = self.tokenizer.convert_ids_to_tokens(config.pad_token_id)
 
-        # The published ONNX export runs on Intel macOS, where PyTorch 2.2 cannot
-        # import the ModernBERT classifier under Python 3.12.
-        self.onnx = sys.platform == "darwin" and platform.machine() == "x86_64"
         if self.onnx:
             import onnxruntime
 
-            onnx_file = cached_file(model_id, "onnx/model.onnx", **pretrained)
+            onnx_file = cached_file(model_id, weights_file, **pretrained)
             if onnx_file is None:
                 raise RuntimeError(f"Missing ONNX reranker for {model_id}@{revision}")
             self.session = onnxruntime.InferenceSession(

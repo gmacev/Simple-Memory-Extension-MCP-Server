@@ -11,6 +11,7 @@ import torch
 from sentence_transformers import SentenceTransformer
 from transformers import AutoTokenizer, PreTrainedTokenizerBase
 
+from .model_cache import TRANSFORMERS_CACHE, has_cached_files
 from .reranker import Reranker
 from .tokenization import count_token_lengths
 
@@ -21,6 +22,24 @@ DEFAULT_RERANKER_REVISION = "927f5be31280298a51cf29af8a29cb111ed812c5"
 DEFAULT_QUERY_INSTRUCTION = (
     "Given a memory query, retrieve stored information useful for answering the query "
     "or guiding an action."
+)
+EMBEDDING_TOKENIZER_FILES = (
+    "config.json",
+    "tokenizer_config.json",
+    "tokenizer.json",
+    "special_tokens_map.json",
+    "added_tokens.json",
+    "merges.txt",
+    "vocab.json",
+)
+# Sentence Transformers can silently substitute default pooling when modules.json
+# is missing. Require the complete inference configuration for the pinned model.
+EMBEDDING_MODEL_FILES = (
+    *EMBEDDING_TOKENIZER_FILES,
+    "model.safetensors",
+    "modules.json",
+    "config_sentence_transformers.json",
+    "1_Pooling/config.json",
 )
 
 
@@ -129,7 +148,7 @@ class ModelRuntime:
                     model_kwargs=self._model_kwargs(),
                     processor_kwargs={"padding_side": "left"},
                     trust_remote_code=True,
-                    local_files_only=self.config.local_files_only,
+                    local_files_only=self._use_cached_embedding(tokenizer_only=False),
                 )
             return self._embedding
 
@@ -152,9 +171,37 @@ class ModelRuntime:
                     self.config.embedding_model,
                     revision=self.config.embedding_revision,
                     trust_remote_code=True,
-                    local_files_only=self.config.local_files_only,
+                    local_files_only=self._use_cached_embedding(tokenizer_only=True),
                 )
             return self._tokenizer
+
+    def _use_cached_embedding(self, *, tokenizer_only: bool) -> bool:
+        if self.config.local_files_only:
+            return True
+
+        model_id, revision = self.config.embedding_model, self.config.embedding_revision
+        if (model_id, revision) != (DEFAULT_EMBEDDING_MODEL, DEFAULT_EMBEDDING_REVISION):
+            return False
+        if tokenizer_only:
+            return has_cached_files(
+                model_id, revision, EMBEDDING_TOKENIZER_FILES, cache_dir=TRANSFORMERS_CACHE
+            )
+
+        cache_dir = os.getenv("SENTENCE_TRANSFORMERS_HOME") or None
+        # With no explicit Sentence Transformers cache, the two libraries can
+        # resolve different directories. Only use offline loading if both are ready.
+        return has_cached_files(
+            model_id, revision, EMBEDDING_MODEL_FILES, cache_dir=cache_dir
+        ) and (
+            cache_dir is not None
+            or TRANSFORMERS_CACHE is None
+            or has_cached_files(
+                model_id,
+                revision,
+                (*EMBEDDING_TOKENIZER_FILES, "model.safetensors"),
+                cache_dir=TRANSFORMERS_CACHE,
+            )
+        )
 
     def count_tokens(self, texts: list[str]) -> list[int]:
         return count_token_lengths(self._get_tokenizer(), texts) if texts else []

@@ -273,7 +273,7 @@ All configuration is optional; the defaults are suitable for a normal local inst
 | `SIMPLE_MEMORY_DB_PATH` | Complete SQLite database path | `<data-dir>/memory.db` |
 | `SIMPLE_MEMORY_MODELS` | Set to `disabled` for lexical-only operation | `enabled` |
 | `SIMPLE_MEMORY_DEVICE` | Runtime device such as `cuda`, `xpu`, `mps`, or `cpu` | `auto` |
-| `SIMPLE_MEMORY_LOCAL_FILES_ONLY` | Prevent model downloads and use the local cache only | `false` |
+| `SIMPLE_MEMORY_LOCAL_FILES_ONLY` | Set to `true` to prevent downloads. By default, built-in model revisions load locally when their required files are cached and allow downloads if files are missing. | `false` |
 | `SIMPLE_MEMORY_LOG_LEVEL` | `debug`, `info`, `warn`, or `error` | `info` |
 | `SIMPLE_MEMORY_MODEL_TIMEOUT_MS` | Model execution timeout after work reaches the worker | `600000` |
 | `SIMPLE_MEMORY_INFERENCE_QUEUE_LIMIT` | Maximum queued and running model operations | `128` |

@@ -48,7 +48,6 @@ async function main(): Promise<void> {
           startup.signal.throwIfAborted();
           await service.upgradeEmbeddingIndex((message) => logger.info(message), startup.signal);
           modelRuntime.markReady();
-          return service.reindexPending(undefined, startup.signal);
         },
         startup.signal,
       );
@@ -65,14 +64,20 @@ async function main(): Promise<void> {
       }
     };
     pendingIndexDrain = retryPreparation()
-      .then(async ({ indexed, failed }) => {
-        if (indexed > 0 || failed > 0) {
-          logger.info('Finished recovered indexing work', { indexed, failed });
+      .then(async (recovered) => {
+        if (recovered && (recovered.indexed > 0 || recovered.failed > 0)) {
+          logger.info('Finished recovered indexing work', recovered);
         }
         while (modelRuntime && !startup.signal.aborted) {
+          try {
+            if (service.hasPendingIndexWork()) {
+              await service.reindexPending(undefined, startup.signal);
+            }
+          } catch (error) {
+            if (startup.signal.aborted) return;
+            logger.warn('Pending indexing will retry', { error: String(error) });
+          }
           await delay(5_000, undefined, { signal: startup.signal, ref: false });
-          if (service.hasPendingIndexWork())
-            await service.reindexPending(undefined, startup.signal);
         }
       })
       .catch((error: unknown) => {

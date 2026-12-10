@@ -2,20 +2,15 @@
 
 import errno
 import hashlib
-import io
 import json
 import os
-import platform
 import re
 import shutil
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 import tomllib
-import urllib.request
-import zipfile
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -85,45 +80,6 @@ def run(args, *, env=None):
                 check_cancelled()
         if child.returncode:
             raise subprocess.CalledProcessError(child.returncode, args)
-
-
-def uv_binary(root):
-    if override := os.environ.get("SIMPLE_MEMORY_UV"):
-        return shutil.which(override) or override
-    manifest = json.loads((PROJECT / "uv-wheels.json").read_text(encoding="utf-8-sig"))
-    arch = {"amd64": "x64", "x86_64": "x64", "aarch64": "arm64", "arm64": "arm64"}
-    target = f"{sys.platform}-{arch.get(platform.machine().lower(), platform.machine())}"
-    wheel = manifest["wheels"].get(target)
-    if wheel is None:
-        raise RuntimeError(f"No bundled uv download is available for {target}")
-    folder = root / "tools" / manifest["version"]
-    binary = folder / f"uv{EXE}"
-    with locked(folder / "install.lock"):
-        if not binary.is_file():
-            report(f"Downloading uv {manifest['version']}")
-            payload = bytearray()
-            with urllib.request.urlopen(wheel["url"], timeout=60) as response:
-                while len(payload) <= wheel["size"] and (chunk := response.read(64 * 1024)):
-                    check_cancelled()
-                    payload.extend(chunk)
-            if (
-                len(payload) != wheel["size"]
-                or hashlib.sha256(payload).hexdigest() != wheel["sha256"]
-            ):
-                raise RuntimeError("The downloaded uv wheel failed its integrity check")
-            with zipfile.ZipFile(io.BytesIO(payload)) as archive:
-                (entry,) = [
-                    name for name in archive.namelist() if name.endswith(f".data/scripts/uv{EXE}")
-                ]
-                with tempfile.NamedTemporaryFile(dir=folder, delete=False) as pending:
-                    temporary = Path(pending.name)
-                    pending.write(archive.read(entry))
-                try:
-                    temporary.chmod(0o700)
-                    temporary.replace(binary)
-                finally:
-                    temporary.unlink(missing_ok=True)
-    return binary
 
 
 def torch_backend():
@@ -252,7 +208,7 @@ def provision(root, pid):
     ready = environment.with_suffix(".ready")
     with locked(environment.with_suffix(".lock")):
         if not ready.is_file() or not python.is_file():
-            uv = uv_binary(root)
+            uv = os.environ["SIMPLE_MEMORY_UV"]
             env = {**os.environ, "UV_PROJECT_ENVIRONMENT": str(environment)}
             sync = [
                 uv,
@@ -263,7 +219,6 @@ def provision(root, pid):
                 "--no-dev",
                 "--no-install-project",
                 "--no-config",
-                "--no-managed-python",
                 "--python",
                 sys.executable,
             ]

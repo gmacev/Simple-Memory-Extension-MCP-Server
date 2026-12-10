@@ -227,6 +227,11 @@ try {
   assert.equal(lexical.results[0]?.id, id);
   if (models) {
     await waitForIndexed();
+    const privatePython = await readdir(path.join(runtime, 'tools', 'python'));
+    assert.ok(
+      privatePython.some((name) => name.startsWith('cpython-3.12.')),
+      'launch should automatically install a private CPython runtime',
+    );
     const semantic = await call('memory_search', {
       query: 'Where is the backup communication device kept?',
       mode: 'quality',

@@ -1,66 +1,18 @@
-import { execFile, spawn } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import {
-  access,
-  copyFile,
-  cp,
-  mkdir,
-  mkdtemp,
-  readFile,
-  rename,
-  rm,
-  writeFile,
-} from 'node:fs/promises';
+import { access, copyFile, cp, mkdir, mkdtemp, rename, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { promisify } from 'node:util';
 import * as z from 'zod/v4';
 import type { AppConfig } from '../config.js';
 import type { Logger } from '../logger.js';
+import { preparePrivatePython } from './python-installer.js';
 
-const exec = promisify(execFile);
 const workerPaths = z.object({
   pythonExecutablePath: z.string(),
   pythonProjectPath: z.string(),
 });
 type WorkerPaths = z.infer<typeof workerPaths>;
-
-async function findPython(project: string, signal?: AbortSignal): Promise<string> {
-  const version = (await readFile(path.join(project, '.python-version'), 'utf8')).trim();
-  const candidates: [string, string[]][] =
-    process.platform === 'win32'
-      ? [
-          ['py', [`-${version}`]],
-          ['python', []],
-          [`python${version}`, []],
-        ]
-      : [
-          [`python${version}`, []],
-          ['python3', []],
-          ['python', []],
-        ];
-  for (const [command, arguments_] of candidates) {
-    try {
-      const { stdout } = await exec(
-        command,
-        [
-          ...arguments_,
-          '-I',
-          '-X',
-          'utf8',
-          '-c',
-          'import json, sys; print(json.dumps([sys.version.split()[0], sys.executable]))',
-        ],
-        { signal, timeout: 5_000, windowsHide: true },
-      );
-      const [installed, executable] = z.tuple([z.string(), z.string()]).parse(JSON.parse(stdout));
-      if (installed.startsWith(`${version}.`) && path.isAbsolute(executable)) return executable;
-    } catch {
-      signal?.throwIfAborted();
-    }
-  }
-  throw new Error(`Install Python ${version} and make it available on PATH to use local models`);
-}
 
 export class ManagedModelRuntime {
   private paths: WorkerPaths | undefined;
@@ -123,9 +75,15 @@ export class ManagedModelRuntime {
           filter: (source) => !['__pycache__', '.pytest_cache'].includes(path.basename(source)),
         }),
       ]);
-      const executable = await findPython(snapshot, signal);
+      const { python, uv, env } = await preparePrivatePython(root, snapshot, this.logger, signal);
       signal?.throwIfAborted();
-      this.paths = await this.bootstrap(executable, snapshot, root, signal);
+      this.paths = await this.bootstrap(
+        python,
+        snapshot,
+        root,
+        { ...env, SIMPLE_MEMORY_UV: uv },
+        signal,
+      );
       this.failure = undefined;
     } finally {
       await rm(snapshot, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
@@ -136,6 +94,7 @@ export class ManagedModelRuntime {
     executable: string,
     project: string,
     root: string,
+    env: NodeJS.ProcessEnv,
     signal?: AbortSignal,
   ): Promise<WorkerPaths> {
     const result = await new Promise<string>((resolve, reject) => {
@@ -152,7 +111,7 @@ export class ManagedModelRuntime {
         {
           stdio: ['pipe', 'pipe', 'pipe'],
           windowsHide: true,
-          env: process.env,
+          env,
         },
       );
       const cancel = () => child.stdin.end();

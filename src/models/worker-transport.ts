@@ -5,6 +5,7 @@ import type { AppConfig } from '../config.js';
 import type { Logger } from '../logger.js';
 import { compileSchema } from '../validation.js';
 import { ModelWorkerFailureError } from './inference-errors.js';
+import type { ManagedModelRuntime } from './managed-runtime.js';
 
 const workerResponseSchema = compileSchema(
   z.discriminatedUnion('ok', [
@@ -47,6 +48,7 @@ export class ModelWorkerTransport implements InferenceWorkerTransport {
     private readonly config: AppConfig,
     private readonly logger: Logger,
     private readonly forwardWorkerStderr = false,
+    private readonly runtime: ManagedModelRuntime | null = null,
   ) {}
 
   public get processStarts(): number {
@@ -78,10 +80,12 @@ export class ModelWorkerTransport implements InferenceWorkerTransport {
     }
     if (this.process) return this.process;
 
-    const child = spawn(this.config.pythonExecutablePath, ['-m', 'simple_memory_models.worker'], {
-      cwd: this.config.pythonProjectPath,
+    const worker = this.runtime?.worker ?? this.config;
+    const child = spawn(worker.pythonExecutablePath, ['-m', 'simple_memory_models.worker'], {
+      cwd: worker.pythonProjectPath,
       env: {
         ...process.env,
+        ...(this.runtime ? { PYTHONPATH: '', PYTHONNOUSERSITE: '1' } : {}),
         PYTHONUNBUFFERED: '1',
         PYTHONUTF8: '1',
         SIMPLE_MEMORY_DEVICE: this.config.device,

@@ -100,11 +100,11 @@ async function run() {
     try {
       await disabledService.upgradeEmbeddingIndex();
     } catch (error) {
-      skipModelsRejected = String(error).includes('without --skip-models');
+      skipModelsRejected = String(error).includes('with local models enabled');
     }
     assert(
       skipModelsRejected,
-      'an existing database requiring re-embedding should reject --skip-models',
+      'an existing database requiring re-embedding requires enabled models',
     );
 
     const messages = [];

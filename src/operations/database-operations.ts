@@ -1,10 +1,10 @@
 import { access, copyFile, mkdir, readdir, rename, rm, stat } from 'node:fs/promises';
 import path from 'node:path';
-import Database from 'better-sqlite3';
-import * as sqliteVec from 'sqlite-vec';
+import type Database from 'better-sqlite3';
 import type { AppConfig } from '../config.js';
 import { Logger } from '../logger.js';
 import { applyMigrations } from '../storage/migrations/index.js';
+import { loadVectorExtension, openDatabase } from '../storage/sqlite.js';
 import { acquireDatabaseRestoreLease } from './database-runtime.js';
 
 export interface DatabaseBackupResult {
@@ -34,7 +34,7 @@ function defaultBackupPath(databasePath: string): string {
 }
 
 function inspectOpenDatabase(database: Database.Database): number {
-  sqliteVec.load(database);
+  loadVectorExtension(database);
   database.pragma('foreign_keys = ON');
   database.pragma('busy_timeout = 5000');
   const quickCheck = database.pragma('quick_check', { simple: true });
@@ -68,7 +68,7 @@ export async function backupDatabase(
       if (error instanceof Error && 'code' in error && error.code === 'ENOENT') return;
       throw error;
     });
-  const database = new Database(source, { readonly: true, fileMustExist: true });
+  const database = openDatabase(source, { readonly: true, fileMustExist: true });
   let schemaVersion: number;
   try {
     schemaVersion = inspectOpenDatabase(database);
@@ -133,7 +133,7 @@ export async function restoreDatabase(
     await stat(source);
     await mkdir(path.dirname(target), { recursive: true });
 
-    const sourceDatabase = new Database(source, { readonly: true, fileMustExist: true });
+    const sourceDatabase = openDatabase(source, { readonly: true, fileMustExist: true });
     try {
       inspectOpenDatabase(sourceDatabase);
     } catch (error) {
@@ -149,9 +149,9 @@ export async function restoreDatabase(
     await backupDatabase(source, staged);
     let schemaVersion = 0;
     try {
-      const stagedDatabase = new Database(staged);
+      const stagedDatabase = openDatabase(staged);
       try {
-        sqliteVec.load(stagedDatabase);
+        loadVectorExtension(stagedDatabase);
         stagedDatabase.pragma('foreign_keys = ON');
         stagedDatabase.pragma('busy_timeout = 5000');
         const migration = applyMigrations(stagedDatabase, staged, new Logger(config.logLevel));
@@ -204,7 +204,7 @@ export async function restoreDatabase(
         await removeDatabaseFiles(target);
         if (safetyBackupPath) {
           await copyFile(safetyBackupPath, target);
-          const recovered = new Database(target, { readonly: true, fileMustExist: true });
+          const recovered = openDatabase(target, { readonly: true, fileMustExist: true });
           try {
             inspectOpenDatabase(recovered);
           } finally {

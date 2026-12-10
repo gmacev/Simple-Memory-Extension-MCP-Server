@@ -1,8 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import path from 'node:path';
-import Database from 'better-sqlite3';
-import * as sqliteVec from 'sqlite-vec';
+import type Database from 'better-sqlite3';
 import * as z from 'zod/v4';
 import type { AppConfig } from '../config.js';
 import { MemoryIdentityConflictError } from '../domain/errors.js';
@@ -50,6 +49,7 @@ import { passageRef } from '../retrieval/passage-ref.js';
 import { passageText, segmentTimes } from '../retrieval/temporal.js';
 import { compileSchema } from '../validation.js';
 import { applyMigrations, type MigrationStatus } from './migrations/index.js';
+import { loadVectorExtension, openDatabase } from './sqlite.js';
 
 type Row = Record<string, unknown>;
 
@@ -129,6 +129,16 @@ function embeddingProfileId(input: EmbeddingIndexProfile): string {
       }),
     )
     .digest('hex');
+}
+
+export function configuredEmbeddingProfile(config: AppConfig): EmbeddingIndexProfile {
+  return {
+    provider: 'huggingface',
+    model: config.embeddingModel,
+    modelRevision: config.embeddingRevision,
+    dimensions: config.embeddingDimension,
+    instructionHash: createHash('sha256').update(config.queryInstruction).digest('hex'),
+  };
 }
 
 function float32Buffer(vector: ArrayLike<number>): Buffer {
@@ -347,7 +357,7 @@ export class MemoryStore {
     private readonly logger: Logger,
   ) {
     mkdirSync(path.dirname(config.databasePath), { recursive: true });
-    this.database = new Database(config.databasePath);
+    this.database = openDatabase(config.databasePath);
     this.database.pragma('journal_mode = WAL');
     this.database.pragma('foreign_keys = ON');
     this.database.pragma('busy_timeout = 5000');
@@ -355,7 +365,7 @@ export class MemoryStore {
     this.database.pragma('cache_size = -16000');
     let vectorExtensionLoaded = false;
     try {
-      sqliteVec.load(this.database);
+      loadVectorExtension(this.database);
       vectorExtensionLoaded = true;
     } catch (error) {
       this.logger.warn('sqlite-vec unavailable; semantic search will degrade', {
@@ -1824,9 +1834,14 @@ export class MemoryStore {
     status: IndexStatus,
     error?: string,
     claimedJob?: { id: string; status?: 'complete' | 'failed' },
+    requireActiveProfile = false,
   ): void {
     const timestamp = now();
     const transaction = this.database.transaction(() => {
+      if (requireActiveProfile && !this.acceptsEmbeddingProfile()) {
+        this.deferIndexJob(revisionId);
+        return;
+      }
       this.database
         .prepare(
           `UPDATE memories SET index_status = ?, updated_at = updated_at
@@ -1852,7 +1867,7 @@ export class MemoryStore {
           .run(jobStatus, error ?? null, timestamp, revisionId);
       }
     });
-    transaction();
+    transaction.immediate();
   }
 
   public indexSegments(
@@ -1860,8 +1875,17 @@ export class MemoryStore {
     segments: SegmentRecord[],
     title: string | null,
     tags: string[],
+    options: { preserveExisting?: boolean; requireActiveProfile?: boolean } = {},
   ): void {
     const transaction = this.database.transaction(() => {
+      const preserveExisting =
+        options.preserveExisting ||
+        (options.requireActiveProfile && !this.acceptsEmbeddingProfile());
+      if (
+        preserveExisting &&
+        this.getRow('SELECT 1 FROM memory_segments WHERE revision_id = ? LIMIT 1', revisionId)
+      )
+        return;
       if (this.vectorAvailable) {
         const priorSegmentIds = this.allRows(
           'SELECT id FROM memory_segments WHERE revision_id = ?',
@@ -1911,7 +1935,7 @@ export class MemoryStore {
       }
       this.projectSegmentTimes(revisionId);
     });
-    transaction();
+    transaction.immediate();
   }
 
   private projectSegmentTimes(revisionId: string): void {
@@ -2072,10 +2096,12 @@ export class MemoryStore {
     segments: SegmentRecord[],
     vectors: ReadonlyArray<ArrayLike<number>>,
     modelProfileId: string,
-  ): void {
+    requireActiveProfile = false,
+  ): boolean {
     if (!this.vectorAvailable) throw new Error('sqlite-vec is unavailable');
     if (segments.length !== vectors.length) throw new Error('Segment/vector count mismatch');
     const transaction = this.database.transaction(() => {
+      if (requireActiveProfile && !this.acceptsEmbeddingProfile(modelProfileId)) return false;
       const remove = this.prepare('DELETE FROM memory_vectors WHERE segment_id = ?');
       const removeCurrent = this.prepare('DELETE FROM memory_current_vectors WHERE segment_id = ?');
       const segmentExists = this.prepare(
@@ -2096,7 +2122,7 @@ export class MemoryStore {
         'UPDATE memory_segments SET model_profile_id = ? WHERE id = ?',
       );
       const firstSegment = segments[0];
-      if (!firstSegment) return;
+      if (!firstSegment) return true;
       const current = this.requireRow(
         `SELECT memory.id AS memory_id,
                 memory.current_revision_id,
@@ -2152,8 +2178,23 @@ export class MemoryStore {
         }
         markProfile.run(modelProfileId, segment.id);
       }
+      return true;
     });
-    transaction();
+    return transaction.immediate();
+  }
+
+  public acceptsEmbeddingProfile(
+    id = embeddingProfileId(configuredEmbeddingProfile(this.config)),
+  ): boolean {
+    const active = this.getRow('SELECT id FROM embedding_index_generations WHERE is_current = 1');
+    return !active || active.id === id;
+  }
+
+  public deferIndexJob(revisionId: string): void {
+    this.prepare(
+      `UPDATE index_jobs SET status = 'pending', error = NULL, updated_at = ?
+       WHERE revision_id = ? AND status = 'running' AND embedding_generation_id IS NULL`,
+    ).run(now(), revisionId);
   }
 
   public markRevisionIndexRunning(revisionId: string): void {

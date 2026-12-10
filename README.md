@@ -44,50 +44,32 @@ Model files are stored separately in the standard Hugging Face cache.
 
 ## Installation
 
-Requirements:
-
-- Node.js 22 or newer (latest LTS recommended)
-- npm 10 or newer
-- Internet access during the first model download
-
-Clone the repository and run the setup command:
-
-```bash
-git clone https://github.com/gmacev/Simple-Memory-Extension-MCP-Server.git
-cd Simple-Memory-Extension-MCP-Server
-npm run setup
-```
-
-Or ask your agent to set up Simple Memory from this repository.
-
-The first setup downloads the models if they are not already cached.
+- Install Node.js 22 or newer with npm and CPython 3.12. We recommend the current Node.js LTS and npm 11.16 or newer.
+- Add the command below to your MCP client. Simple Memory downloads uv, Python dependencies, and the pinned models as needed. The first launch requires internet access and may take several minutes. You can connect and use lexical recall while the local models are being prepared.
+- Supported packaged targets are Windows x64, macOS Apple Silicon and Intel, and Linux glibc x64 and ARM64.
 
 ## Updating
 
-Completely stop the MCP client that is using Simple Memory, then update the repository and installation. The server must not be running because loaded native dependencies may need to be replaced:
+The next time your MCP client starts Simple Memory, npm checks the published `latest` tag. The server reuses the local model environment when compatible, applies any database migrations with a backup, and rebuilds the semantic index in the background when the embedding profile changes.
 
-```bash
-git pull
-npm run update
-```
-
-Restart the MCP client afterward.
-
-Starting with v3.13.0, Simple Memory uses its pinned hs-rerank-1 revision and plain query–document pairs. Remove any custom reranker model, revision, or instruction settings from your client configuration or environment. The server ignores those settings.
+If you already use a checkout-based launch command, replace that entry with the npm command once. Keep any existing `SIMPLE_MEMORY_DATA_DIR` or `SIMPLE_MEMORY_DB_PATH` setting so the server opens the same database. Keep any Hugging Face cache settings too. The new install reuses downloaded weights for the same revisions and creates its own Python environment.
 
 ## Connect your agent
 
-Configure your MCP client to launch the server through stdio. The client starts the server automatically; you do not need to run `npm start` separately.
+Configure your MCP client to launch the server through stdio. The `--allow-scripts` argument permits npm to install the native SQLite dependency.
 
 Simple Memory supports MCP 2026-07-28 and automatically remains compatible with 2025-era stdio and Streamable HTTP clients. HTTP requests are stateless, while memories remain durable in the shared SQLite database.
 
 <details>
 <summary>Codex</summary>
 
-Run:
+Add this entry to `~/.codex/config.toml`. The startup timeout allows npm to install the Node package when its cache is cold.
 
-```bash
-codex mcp add simple-memory -- node /absolute/path/to/Simple-Memory-Extension-MCP-Server/dist/index.js
+```toml
+[mcp_servers.simple-memory]
+command = "npx"
+args = ["--yes", "--prefer-online", "--allow-scripts=better-sqlite3", "simple-memory-extension-mcp-server@latest"]
+startup_timeout_sec = 120
 ```
 
 </details>
@@ -98,7 +80,7 @@ codex mcp add simple-memory -- node /absolute/path/to/Simple-Memory-Extension-MC
 Run:
 
 ```bash
-claude mcp add --scope user simple-memory -- node /absolute/path/to/Simple-Memory-Extension-MCP-Server/dist/index.js
+claude mcp add --scope user simple-memory -- npx --yes --prefer-online --allow-scripts=better-sqlite3 simple-memory-extension-mcp-server@latest
 ```
 
 </details>
@@ -112,8 +94,8 @@ Add this to `~/.cursor/mcp.json`:
 {
   "mcpServers": {
     "simple-memory": {
-      "command": "node",
-      "args": ["/absolute/path/to/Simple-Memory-Extension-MCP-Server/dist/index.js"]
+      "command": "npx",
+      "args": ["--yes", "--prefer-online", "--allow-scripts=better-sqlite3", "simple-memory-extension-mcp-server@latest"]
     }
   }
 }
@@ -127,7 +109,7 @@ Add this to `~/.cursor/mcp.json`:
 Run:
 
 ```bash
-copilot mcp add simple-memory -- node /absolute/path/to/Simple-Memory-Extension-MCP-Server/dist/index.js
+copilot mcp add simple-memory -- npx --yes --prefer-online --allow-scripts=better-sqlite3 simple-memory-extension-mcp-server@latest
 ```
 
 </details>
@@ -141,8 +123,8 @@ Add this to `~/.gemini/config/mcp_config.json`:
 {
   "mcpServers": {
     "simple-memory": {
-      "command": "node",
-      "args": ["/absolute/path/to/Simple-Memory-Extension-MCP-Server/dist/index.js"]
+      "command": "npx",
+      "args": ["--yes", "--prefer-online", "--allow-scripts=better-sqlite3", "simple-memory-extension-mcp-server@latest"]
     }
   }
 }
@@ -338,10 +320,10 @@ Changing the embedding model, revision, dimensions, or query instruction causes 
 
 | Variable | Purpose | Default |
 | --- | --- | --- |
-| `SIMPLE_MEMORY_TORCH_BACKEND` | PyTorch backend selected during setup or update | Automatically detected |
-| `SIMPLE_MEMORY_UV` | Path to a specific `uv` executable | Automatically located |
-| `SIMPLE_MEMORY_PYTHON` | Path to the Python executable used by the server | Bundled virtual environment |
-| `SIMPLE_MEMORY_PYTHON_PROJECT` | Path to the model-runtime project | Repository `python` directory |
+| `SIMPLE_MEMORY_TORCH_BACKEND` | PyTorch backend selected when provisioning the model environment | Automatically detected |
+| `SIMPLE_MEMORY_UV` | Path to a specific `uv` executable | Pinned download in the local model runtime |
+| `SIMPLE_MEMORY_PYTHON` | Override the managed Python runtime with an existing Python executable | Managed per-user environment |
+| `SIMPLE_MEMORY_PYTHON_PROJECT` | Use an external model runtime project | Packaged Python worker |
 
 If you supply your own Python environment, install the matching Simple Memory worker from the repository's `python` directory when upgrading.
 

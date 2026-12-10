@@ -1,0 +1,36 @@
+name: Publish to npm
+
+on:
+  release:
+    types: [published]
+
+concurrency:
+  group: npm-publish
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+          package-manager-cache: false
+      - name: Require matching release and package versions
+        run: node --input-type=module -e "import pkg from './package.json' with { type:'json' }; if (process.env.GITHUB_REF_NAME !== 'v' + pkg.version) throw new Error('Release tag must match package.json');"
+      - name: Use npm 12
+        run: npm install --global npm@12.2.3
+      - run: npm ci
+      - run: npm run verify
+      - name: Pack and test the release artifact
+        run: npm run probe:package -- --models-disabled
+        env:
+          SIMPLE_MEMORY_PACKAGE_OUTPUT: ${{ runner.temp }}/simple-memory-release.tgz
+      - name: Publish with npm Trusted Publishing
+        run: npm publish "$RUNNER_TEMP/simple-memory-release.tgz" --tag "$NPM_DIST_TAG"
+        env:
+          NPM_DIST_TAG: ${{ github.event.release.prerelease && 'next' || 'latest' }}

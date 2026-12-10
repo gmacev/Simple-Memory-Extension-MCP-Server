@@ -1,0 +1,154 @@
+import { execFile } from 'node:child_process';
+import { createHash, randomUUID } from 'node:crypto';
+import { access, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import path from 'node:path';
+import { promisify } from 'node:util';
+import { unzipSync } from 'fflate';
+import { EnvHttpProxyAgent, fetch } from 'undici';
+import * as z from 'zod/v4';
+import type { Logger } from '../logger.js';
+
+const exec = promisify(execFile);
+const wheelManifest = z.object({
+  version: z.string().regex(/^[0-9]+\.[0-9]+\.[0-9]+$/u),
+  wheels: z.record(
+    z.string(),
+    z.object({
+      url: z.string().url(),
+      sha256: z.string().regex(/^[a-f0-9]{64}$/u),
+      size: z
+        .number()
+        .int()
+        .positive()
+        .max(80 * 1024 * 1024),
+    }),
+  ),
+});
+type UvWheel = z.infer<typeof wheelManifest>['wheels'][string];
+
+async function downloadWheel(wheel: UvWheel, signal?: AbortSignal): Promise<Uint8Array> {
+  const timeout = AbortSignal.timeout(120_000);
+  const dispatcher = new EnvHttpProxyAgent();
+  try {
+    const response = await fetch(wheel.url, {
+      dispatcher,
+      signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+    });
+    if (!response.ok || !response.body) {
+      throw new Error(`Could not download uv (HTTP ${response.status})`);
+    }
+    const payload = new Uint8Array(wheel.size);
+    const reader = response.body.getReader();
+    let written = 0;
+    for (let chunk = await reader.read(); !chunk.done; chunk = await reader.read()) {
+      if (chunk.value.length > payload.length - written) {
+        throw new Error('The downloaded uv wheel exceeds its declared size');
+      }
+      payload.set(chunk.value, written);
+      written += chunk.value.length;
+    }
+    if (
+      written !== wheel.size ||
+      createHash('sha256').update(payload).digest('hex') !== wheel.sha256
+    ) {
+      throw new Error('The downloaded uv wheel failed its integrity check');
+    }
+    return payload;
+  } finally {
+    await dispatcher.destroy();
+  }
+}
+
+async function exists(file: string): Promise<boolean> {
+  try {
+    await access(file);
+    return true;
+  } catch (error) {
+    if (error instanceof Error && 'code' in error && error.code === 'ENOENT') return false;
+    throw error;
+  }
+}
+
+async function installUv(
+  root: string,
+  project: string,
+  logger: Logger,
+  signal?: AbortSignal,
+): Promise<string> {
+  if (process.env.SIMPLE_MEMORY_UV) return process.env.SIMPLE_MEMORY_UV;
+  const manifest = wheelManifest.parse(
+    JSON.parse(await readFile(path.join(project, 'uv-wheels.json'), 'utf8')),
+  );
+  const platform = `${process.platform}-${process.arch}`;
+  const wheel = manifest.wheels[platform];
+  if (!wheel) throw new Error(`No uv wheel is available for ${platform}`);
+  const filename = process.platform === 'win32' ? 'uv.exe' : 'uv';
+  const directory = path.join(root, 'tools', manifest.version);
+  const executable = path.join(directory, filename);
+  if (await exists(executable)) return executable;
+
+  logger.info(`Downloading uv ${manifest.version}`);
+  const payload = await downloadWheel(wheel, signal);
+  const binaries = Object.values(
+    unzipSync(payload, {
+      filter: ({ name }) => name.endsWith(`.data/scripts/${filename}`),
+    }),
+  );
+  const [binary] = binaries;
+  if (binaries.length !== 1 || !binary)
+    throw new Error('The uv wheel does not contain its executable');
+
+  await mkdir(directory, { recursive: true });
+  const temporary = path.join(directory, randomUUID());
+  try {
+    await writeFile(temporary, binary, { flag: 'wx', mode: 0o700 });
+    if (!(await exists(executable))) {
+      try {
+        await rename(temporary, executable);
+      } catch (error) {
+        if (!(await exists(executable))) throw error;
+      }
+    }
+  } finally {
+    await rm(temporary, { force: true });
+  }
+  return executable;
+}
+
+export async function preparePrivatePython(
+  root: string,
+  project: string,
+  logger: Logger,
+  signal?: AbortSignal,
+): Promise<{ python: string; uv: string; env: NodeJS.ProcessEnv }> {
+  const version = (await readFile(path.join(project, '.python-version'), 'utf8')).trim();
+  const uv = await installUv(root, project, logger, signal);
+  const env = {
+    ...process.env,
+    UV_PYTHON_INSTALL_DIR: path.join(root, 'tools', 'python'),
+    UV_PYTHON_DOWNLOADS: 'automatic',
+  };
+  const options = { env, signal, windowsHide: true, timeout: 300_000 };
+  const request = `cpython@${version}`;
+  const find = [
+    'python',
+    'find',
+    '--no-config',
+    '--managed-python',
+    '--no-python-downloads',
+    request,
+  ];
+  let python: string;
+  try {
+    python = (await exec(uv, find, options)).stdout.trim();
+  } catch {
+    signal?.throwIfAborted();
+    logger.info(`Downloading a private Python ${version} runtime`);
+    const registry = process.platform === 'win32' ? ['--no-registry'] : [];
+    await exec(uv, ['python', 'install', '--no-config', '--no-bin', ...registry, request], options);
+    python = (await exec(uv, find, options)).stdout.trim();
+  }
+  if (!path.isAbsolute(python))
+    throw new Error('uv did not return an absolute Python executable path');
+  return { python, uv, env };
+}

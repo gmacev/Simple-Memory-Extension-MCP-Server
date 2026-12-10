@@ -1,0 +1,35 @@
+{
+  "version": "0.11.29",
+  "wheels": {
+    "win32-x64": {
+      "url": "https://files.pythonhosted.org/packages/83/a2/02a3e74948f15440293723f183f38716c86328f0e234a9c733cce3bde12c/uv-0.11.29-py3-none-win_amd64.whl",
+      "sha256": "abc641b24be42dc5d62f63ecb3500c07a0fb3c596e407963708f59114f0816ad",
+      "size": 27567430
+    },
+    "win32-arm64": {
+      "url": "https://files.pythonhosted.org/packages/48/8f/86a97f1e4c56bd0a300d5da3347b9762c94a95c2296ff8ce1fc043712d98/uv-0.11.29-py3-none-win_arm64.whl",
+      "sha256": "e245e6f95f154ae56793bfc7742ec27334a546469bba4d09c03624470ab451d2",
+      "size": 25735940
+    },
+    "darwin-x64": {
+      "url": "https://files.pythonhosted.org/packages/78/50/b6e195025978174a06b7997bd59ed8663c56152e72401f08f46141ae56c6/uv-0.11.29-py3-none-macosx_10_12_x86_64.whl",
+      "sha256": "7711c46452b44332352d344b5818ad8faf04596efaf837d8114aa9984e4a9610",
+      "size": 24804743
+    },
+    "darwin-arm64": {
+      "url": "https://files.pythonhosted.org/packages/6c/6e/2260f37ec915cf16f6008b9bf639081eb3efcbc09e37b5bb25b3d29328a5/uv-0.11.29-py3-none-macosx_11_0_arm64.whl",
+      "sha256": "257c6df4393116114f296f7a02f51db9a2117f68c3ae93bbe218fa79e6521df3",
+      "size": 23506367
+    },
+    "linux-x64": {
+      "url": "https://files.pythonhosted.org/packages/0d/28/3fa1c2061d588184840e3e4ab17e6d318c744bb2fcb15ddb0c29b5bc0bb3/uv-0.11.29-py3-none-manylinux_2_17_x86_64.manylinux2014_x86_64.whl",
+      "sha256": "eec03a8b63d55915694db3af4e91324b39ced49e2aeac7af37851c7eb3f470ea",
+      "size": 26914059
+    },
+    "linux-arm64": {
+      "url": "https://files.pythonhosted.org/packages/b5/41/4f44a7502844f714f44f6de70ac6360ee7ee6bb053258cb994d6657ccf40/uv-0.11.29-py3-none-manylinux_2_17_aarch64.manylinux2014_aarch64.musllinux_1_1_aarch64.whl",
+      "sha256": "aa166ce529cfbce6b3afaabdc4cdbfdf9e3e3d82413c709d679ff374eb76d5e9",
+      "size": 25326589
+    }
+  }
+}

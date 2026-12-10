@@ -1,6 +1,6 @@
 {
   "name": "simple-memory-extension-mcp-server",
-  "version": "3.14.2",
+  "version": "3.15.0",
   "description": "A local-first, generic persistent memory layer for MCP agents",
   "repository": {
     "type": "git",
@@ -9,24 +9,35 @@
   "bugs": {
     "url": "https://github.com/gmacev/Simple-Memory-Extension-MCP-Server/issues"
   },
+  "homepage": "https://github.com/gmacev/Simple-Memory-Extension-MCP-Server#readme",
+  "publishConfig": {
+    "access": "public"
+  },
   "type": "module",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
   "bin": {
+    "simple-memory-extension-mcp-server": "dist/index.js",
     "simple-memory": "dist/index.js",
     "memoryctl": "dist/cli.js"
   },
   "files": [
     "dist",
-    "python",
+    "python/.python-version",
+    "python/bootstrap_runtime.py",
+    "python/optimize_imports.py",
+    "python/pyproject.toml",
+    "python/src",
+    "python/uv.lock",
+    "python/uv-wheels.json",
     "README.md",
     "UNICODE-LICENSE.txt",
     "LICENSE"
   ],
   "scripts": {
-    "setup": "node scripts/setup.mjs setup",
-    "update": "node scripts/setup.mjs update",
     "build": "tsc -p tsconfig.json",
+    "clean": "node --input-type=module -e \"import { rmSync } from 'node:fs'; rmSync('dist', { recursive: true, force: true })\"",
+    "prepack": "npm run clean && npm run build",
     "check": "tsc -p tsconfig.json --noEmit",
     "dev": "tsx src/index.ts",
     "start": "node dist/index.js",
@@ -45,6 +56,7 @@
     "probe:model-protocol": "node scripts/python-worker-protocol-probe.mjs",
     "probe:runtime-optimizations": "node scripts/python-runtime-optimization-probe.mjs",
     "probe:operations": "node scripts/operations-probe.mjs",
+    "probe:package": "node scripts/package-probe.mjs",
     "probe:load": "node scripts/load-probe.mjs",
     "verify": "node scripts/verify.mjs",
     "format": "biome check --write src scripts",
@@ -58,7 +70,11 @@
     "agents",
     "f2llm"
   ],
-  "author": "gmacev",
+  "author": {
+    "name": "Giedrius Macevičius",
+    "email": "gmacev@gmail.com",
+    "url": "https://github.com/gmacev/"
+  },
   "license": "MIT",
   "engines": {
     "node": ">=22.0.0",
@@ -71,8 +87,11 @@
     "@modelcontextprotocol/server": "2.5.0",
     "better-sqlite3": "12.11.1",
     "express": "5.2.1",
+    "fflate": "0.8.4",
     "jose": "6.2.3",
+    "semver": "7.8.6",
     "sqlite-vec": "0.1.9",
+    "undici": "7.30.5",
     "zod": "4.6.7"
   },
   "devDependencies": {
@@ -80,6 +99,7 @@
     "@types/better-sqlite3": "7.6.13",
     "@types/express": "5.0.6",
     "@types/node": "22.20.1",
+    "@types/semver": "7.8.0",
     "tsx": "4.23.1",
     "typescript": "7.0.2"
   },

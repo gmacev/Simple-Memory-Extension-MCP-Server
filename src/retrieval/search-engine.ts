@@ -10,6 +10,7 @@ import type {
   SearchTemporalContext,
 } from '../domain/types.js';
 import type { Logger } from '../logger.js';
+import type { ManagedModelRuntime } from '../models/managed-runtime.js';
 import type { ModelClient } from '../models/model-client.js';
 import type { MemoryStore, RankedSegment } from '../storage/memory-store.js';
 import { passageRef } from './passage-ref.js';
@@ -279,6 +280,7 @@ export class SearchEngine {
     private readonly store: MemoryStore,
     private readonly models: ModelClient,
     private readonly logger: Logger,
+    private readonly modelRuntime: ManagedModelRuntime | null = null,
   ) {}
 
   public async search(options: SearchOptions): Promise<SearchResponse> {
@@ -383,6 +385,10 @@ export class SearchEngine {
             if (!this.config.modelsEnabled || !this.store.vectorAvailable) {
               throw new Error('Semantic inference or vector storage is disabled');
             }
+            this.modelRuntime?.requireReady();
+            if (this.modelRuntime && !this.store.acceptsEmbeddingProfile()) {
+              throw new Error('A newer Simple Memory release manages the semantic index');
+            }
             const embedStarted = performance.now();
             const vector = await this.models.embedQuery(options.query);
             stages.embedMs = roundStageMs(performance.now() - embedStarted);
@@ -397,6 +403,9 @@ export class SearchEngine {
               dimensions: vector.length,
               instructionHash: profile.query_instruction_hash,
             });
+            if (this.modelRuntime && !this.store.acceptsEmbeddingProfile(modelProfileId)) {
+              throw new Error('The active embedding profile changed during search');
+            }
             const semanticStarted = performance.now();
             const candidates = this.store.semanticCandidates(
               vector,
@@ -511,6 +520,7 @@ export class SearchEngine {
       const rerankSet = ordered.slice(0, rerankCandidateLimit(topK, this.config.rerankCandidates));
       try {
         const rerankStarted = performance.now();
+        this.modelRuntime?.requireReady();
         const scores = await this.models.rerank(
           options.query,
           rerankSet.map((candidate) => rerankDocument(candidate)),

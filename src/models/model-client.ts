@@ -8,6 +8,7 @@ import {
   InferenceScheduler,
   type InferenceSchedulerSnapshot,
 } from './inference-scheduler.js';
+import type { ManagedModelRuntime } from './managed-runtime.js';
 import { ModelWorkerTransport } from './worker-transport.js';
 
 const modelHealthSchema = compileSchema(
@@ -70,8 +71,13 @@ export class ModelClient {
   private readonly queryEmbeddingCache = new Map<string, Promise<EmbeddingVector>>();
   private readonly rerankCache = new Map<string, Promise<number>>();
 
-  public constructor(config: AppConfig, logger: Logger, forwardWorkerStderr = false) {
-    this.transport = new ModelWorkerTransport(config, logger, forwardWorkerStderr);
+  public constructor(
+    config: AppConfig,
+    logger: Logger,
+    forwardWorkerStderr = false,
+    runtime: ManagedModelRuntime | null = null,
+  ) {
+    this.transport = new ModelWorkerTransport(config, logger, forwardWorkerStderr, runtime);
     this.scheduler = new InferenceScheduler(config, this.transport, logger);
   }
 

@@ -1,6 +1,9 @@
 import { randomUUID } from 'node:crypto';
-import { mkdir, open, readdir, readFile, rm } from 'node:fs/promises';
+import { mkdir, open, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import { gt } from 'semver';
+import { openDatabase } from '../storage/sqlite.js';
 
 export interface DatabaseRuntimeLease {
   release(): Promise<void>;
@@ -8,6 +11,77 @@ export interface DatabaseRuntimeLease {
 
 function runtimeDirectory(databasePath: string): string {
   return `${path.resolve(databasePath)}.runtime`;
+}
+
+function embeddingReleaseMarker(databasePath: string): string {
+  return path.join(runtimeDirectory(databasePath), 'embedding-release');
+}
+
+export async function resetEmbeddingRelease(databasePath: string): Promise<void> {
+  await rm(embeddingReleaseMarker(databasePath), { force: true });
+}
+
+export async function withDatabaseMaintenance<T>(
+  databasePath: string,
+  operation: 'schema' | 'embedding',
+  run: () => T | Promise<T>,
+  signal?: AbortSignal,
+): Promise<T> {
+  const directory = runtimeDirectory(databasePath);
+  await mkdir(directory, { recursive: true });
+  const lock = openDatabase(path.join(directory, `${operation}.sqlite`), { timeout: 0 });
+  try {
+    while (true) {
+      signal?.throwIfAborted();
+      try {
+        lock.exec('BEGIN IMMEDIATE');
+        break;
+      } catch (error) {
+        if (!(error instanceof Error && 'code' in error && error.code === 'SQLITE_BUSY')) {
+          throw error;
+        }
+        await delay(250, undefined, { signal });
+      }
+    }
+    return await run();
+  } finally {
+    lock.close();
+  }
+}
+
+export async function withEmbeddingUpgrade<T>(
+  databasePath: string,
+  releaseVersion: string,
+  run: () => T | Promise<T>,
+  signal?: AbortSignal,
+): Promise<T> {
+  return withDatabaseMaintenance(
+    databasePath,
+    'embedding',
+    async () => {
+      const marker = embeddingReleaseMarker(databasePath);
+      let previous: string | undefined;
+      try {
+        previous = (await readFile(marker, 'utf8')).trim();
+      } catch (error) {
+        if (!(error instanceof Error && 'code' in error && error.code === 'ENOENT')) throw error;
+      }
+      if (previous && gt(previous, releaseVersion)) {
+        throw new Error(`Simple Memory ${previous} already manages this database's semantic index`);
+      }
+      if (previous !== releaseVersion) {
+        const temporary = `${marker}-${randomUUID()}.tmp`;
+        try {
+          await writeFile(temporary, releaseVersion, { flag: 'wx' });
+          await rename(temporary, marker);
+        } finally {
+          await rm(temporary, { force: true });
+        }
+      }
+      return run();
+    },
+    signal,
+  );
 }
 
 function processExists(pid: number): boolean {

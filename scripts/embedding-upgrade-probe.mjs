@@ -100,11 +100,11 @@ async function run() {
     try {
       await disabledService.upgradeEmbeddingIndex();
     } catch (error) {
-      skipModelsRejected = String(error).includes('without --skip-models');
+      skipModelsRejected = String(error).includes('with local models enabled');
     }
     assert(
       skipModelsRejected,
-      'an existing database requiring re-embedding should reject --skip-models',
+      'an existing database requiring re-embedding requires enabled models',
     );
 
     const messages = [];
@@ -131,6 +131,11 @@ async function run() {
       'the no-op update must not invoke embeddings',
     );
 
+    const preparingIndexer = new Indexer(config, store, fakeModels, logger, {
+      status: 'preparing',
+    });
+    await preparingIndexer.indexRevision(revised.revision.id, false, revised);
+
     const inspection = new Database(config.databasePath, { readonly: true });
     sqliteVec.load(inspection);
     const vectorCount = inspection
@@ -144,7 +149,7 @@ async function run() {
       .get().count;
     inspection.close();
     assert(vectorCount > currentVectorCount, 'historical vectors should be preserved separately');
-    assert(currentVectorCount === 3, 'all three current revisions should have current vectors');
+    assert(currentVectorCount === 3, 'a deferred indexing replay should preserve existing vectors');
     assert(profileCount === 1, 'the rebuilt vectors should share one F2LLM profile');
 
     const alternateProfile = {

@@ -1,0 +1,315 @@
+#!/usr/bin/env node
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { copyFile, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import { Client } from '@modelcontextprotocol/client';
+import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
+import Database from 'better-sqlite3';
+import { inc } from 'semver';
+import * as sqliteVec from 'sqlite-vec';
+
+const npmCli = process.env.npm_execpath;
+if (!npmCli) throw new Error('Run this probe through npm');
+const npxCli = path.join(path.dirname(npmCli), 'npx-cli.js');
+const models = !process.argv.includes('--models-disabled');
+const temp = await mkdtemp(path.join(tmpdir(), 'simple-memory-package-'));
+const data = path.join(temp, 'data');
+const database = path.join(data, 'memory.db');
+const runtime = path.join(data, 'model-runtime');
+const deadlineMs = 20 * 60_000;
+let client;
+let previousClient;
+let registry;
+
+function packPackage(cwd = process.cwd(), extraArguments = []) {
+  const packed = JSON.parse(
+    execFileSync(
+      process.execPath,
+      [npmCli, 'pack', '--json', '--pack-destination', temp, ...extraArguments],
+      { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'] },
+    ),
+  );
+  const [pack] = Array.isArray(packed) ? packed : Object.values(packed);
+  return pack;
+}
+
+async function changePackedFile(file, pattern, replacement) {
+  const original = await readFile(file, 'utf8');
+  const modified = original.replace(pattern, replacement);
+  assert.notEqual(modified, original, `Could not update package fixture ${file}`);
+  await writeFile(file, modified);
+}
+
+async function stageUpgrade(original) {
+  const fixture = path.join(temp, 'upgrade-fixture');
+  for (const { path: file } of original.files) {
+    const destination = path.join(fixture, file);
+    await mkdir(path.dirname(destination), { recursive: true });
+    await copyFile(file, destination);
+  }
+  const manifestPath = path.join(fixture, 'package.json');
+  const manifest = JSON.parse(await readFile(manifestPath, 'utf8'));
+  manifest.version = inc(manifest.version, 'patch');
+  assert.ok(manifest.version, 'package version must be valid semver');
+  await writeFile(manifestPath, JSON.stringify(manifest));
+  await changePackedFile(
+    path.join(fixture, 'dist', 'version.js'),
+    original.version,
+    manifest.version,
+  );
+  const worker = path.join(fixture, 'python', 'src', 'simple_memory_models', '__init__.py');
+  await writeFile(
+    worker,
+    `${await readFile(worker, 'utf8')}\n# Updated worker in the package probe\n`,
+  );
+  await changePackedFile(
+    path.join(fixture, 'dist', 'config.js'),
+    /^export const DEFAULT_QUERY_INSTRUCTION = [^\r\n]+$/mu,
+    "export const DEFAULT_QUERY_INSTRUCTION = 'Look up useful recorded facts and evidence.';",
+  );
+  await changePackedFile(
+    path.join(fixture, 'dist', 'storage', 'migrations', 'index.js'),
+    'export const currentSchemaVersion =',
+    `migrations.push({
+      version: migrations.at(-1).version + 1,
+      name: 'package-probe-upgrade',
+      sql: 'CREATE TABLE package_probe_upgrade (id INTEGER PRIMARY KEY);',
+    });
+    export const currentSchemaVersion =`,
+  );
+  return { pack: packPackage(fixture, ['--ignore-scripts']), manifest };
+}
+
+async function startRegistry(original, upgrade) {
+  const versions = {};
+  const tarballs = new Map();
+  const name = original.name;
+  let latest = original.version;
+  registry = createServer((request, response) => {
+    if (request.url === `/${name}`) {
+      response.setHeader('content-type', 'application/json');
+      response.end(JSON.stringify({ name, 'dist-tags': { latest }, versions }));
+    } else if (tarballs.has(request.url)) {
+      response.setHeader('content-type', 'application/octet-stream');
+      response.end(tarballs.get(request.url));
+    } else {
+      response.writeHead(302, { location: `https://registry.npmjs.org${request.url}` }).end();
+    }
+  });
+  await new Promise((resolve) => registry.listen(0, '127.0.0.1', resolve));
+  const url = `http://127.0.0.1:${registry.address().port}`;
+  const manifest = JSON.parse(await readFile('package.json', 'utf8'));
+  for (const { pack, manifest: versionManifest } of [{ pack: original, manifest }, upgrade]) {
+    const tarball = `/${name}/-/${pack.filename}`;
+    tarballs.set(tarball, await readFile(path.join(temp, pack.filename)));
+    versions[pack.version] = {
+      ...versionManifest,
+      dist: { tarball: `${url}${tarball}`, integrity: pack.integrity, shasum: pack.shasum },
+    };
+  }
+  return {
+    url,
+    spec: `${name}@latest`,
+    promote: (version) => {
+      latest = version;
+    },
+  };
+}
+
+async function connect(distribution, extraEnv = {}) {
+  const env = {
+    ...process.env,
+    npm_config_cache: path.join(temp, 'npm-cache'),
+    npm_config_registry: distribution.url,
+    npm_config_audit: 'false',
+    SIMPLE_MEMORY_DATA_DIR: data,
+    SIMPLE_MEMORY_MODELS: models ? 'enabled' : 'disabled',
+    SIMPLE_MEMORY_DEVICE: 'cpu',
+    SIMPLE_MEMORY_TORCH_BACKEND: 'cpu',
+    ...extraEnv,
+  };
+  for (const name of [
+    'SIMPLE_MEMORY_DB_PATH',
+    'SIMPLE_MEMORY_PYTHON',
+    'SIMPLE_MEMORY_PYTHON_PROJECT',
+    'SIMPLE_MEMORY_UV',
+    'npm_config_package',
+  ]) {
+    delete env[name];
+  }
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: [npxCli, '--yes', '--prefer-online', '--allow-scripts=better-sqlite3', distribution.spec],
+    cwd: temp,
+    env,
+  });
+  client = new Client({ name: 'simple-memory-package-probe', version: '1.0.0' });
+  await client.connect(transport, { timeout: 180_000 });
+}
+
+async function call(name, arguments_ = {}, target = client) {
+  const result = await target.callTool({ name, arguments: arguments_ }, undefined, {
+    timeout: 180_000,
+  });
+  assert.ok(!result.isError, JSON.stringify(result.content));
+  return result.structuredContent;
+}
+
+async function waitForIndexed(minimumIndexed = 1) {
+  const expires = Date.now() + deadlineMs;
+  while (Date.now() < expires) {
+    const status = await call('memory_status');
+    assert.notEqual(status.modelRuntime, 'failed', 'automatic model setup failed');
+    if (
+      status.modelRuntime === 'ready' &&
+      status.memories.indexed >= minimumIndexed &&
+      !status.pendingJobs
+    ) {
+      return;
+    }
+    await delay(500);
+  }
+  assert.fail('Timed out waiting for the packaged server to finish indexing');
+}
+
+function dbValue(sql, ...bindings) {
+  const db = new Database(database, { readonly: true });
+  try {
+    sqliteVec.load(db);
+    return db
+      .prepare(sql)
+      .pluck()
+      .get(...bindings);
+  } finally {
+    db.close();
+  }
+}
+
+try {
+  const pack = packPackage();
+  const files = pack.files.map((file) => file.path);
+  for (const file of [
+    'dist/index.js',
+    'dist/cli.js',
+    'python/.python-version',
+    'python/bootstrap_runtime.py',
+    'python/uv-wheels.json',
+    'python/uv.lock',
+    'python/src/simple_memory_models/worker.py',
+  ]) {
+    assert.ok(files.includes(file), `Missing ${file} in the tarball`);
+  }
+  assert.ok(
+    !files.some((file) => /(?:^|\/)(?:\.venv|__pycache__|\.env|tests)(?:\/|$)/u.test(file)),
+  );
+  const tarball = path.join(temp, pack.filename);
+  const upgrade = await stageUpgrade(pack);
+  const distribution = await startRegistry(pack, upgrade);
+  await connect(distribution);
+  assert.equal(client.getServerVersion()?.version, pack.version);
+  const initial = await call('memory_status');
+  assert.equal(initial.vectorAvailable, true);
+  if (models) assert.equal(initial.modelRuntime, 'preparing', 'first handshake waits for setup');
+  const memory = {
+    title: 'Archived lighthouse equipment',
+    content: 'The lighthouse keeper stores the emergency radio in a blue locker.',
+    idempotencyKey: 'package-probe-lighthouse',
+  };
+  const created = await call('memory_create', memory);
+  const id = created.id;
+  const lexical = await call('memory_search', { query: 'lighthouse', mode: 'lexical' });
+  assert.equal(lexical.results[0]?.id, id);
+  if (models) {
+    await waitForIndexed();
+    const privatePython = await readdir(path.join(runtime, 'tools', 'python'));
+    const pythonVersion = (await readFile('python/.python-version', 'utf8')).trim();
+    const interpreterPrefix = `cpython-${pythonVersion}`;
+    assert.ok(
+      privatePython.some(
+        (name) =>
+          name.startsWith(`${interpreterPrefix}.`) || name.startsWith(`${interpreterPrefix}-`),
+      ),
+      'launch should automatically install a private CPython runtime',
+    );
+    const semantic = await call('memory_search', {
+      query: 'Where is the backup communication device kept?',
+      mode: 'quality',
+    });
+    assert.equal(semantic.results[0]?.id, id);
+    assert.ok(!semantic.degraded, semantic.degradationReason);
+  }
+  previousClient = client;
+  client = undefined;
+
+  const generation = models
+    ? dbValue('SELECT id FROM embedding_index_generations WHERE is_current = 1')
+    : undefined;
+  const environments = models ? await readdir(path.join(runtime, 'environments')) : [];
+  distribution.promote(upgrade.pack.version);
+  await connect(distribution, { HF_HUB_OFFLINE: '1' });
+  assert.equal(client.getServerVersion()?.version, upgrade.pack.version);
+  const upgraded = await call('memory_status');
+  assert.equal(upgraded.schemaVersion, initial.schemaVersion + 1);
+  assert.equal(
+    dbValue('SELECT name FROM schema_migrations WHERE version = ?', upgraded.schemaVersion),
+    'package-probe-upgrade',
+  );
+  const backupPrefix = `memory.db.backup-v${initial.schemaVersion}-to-v${upgraded.schemaVersion}-`;
+  assert.ok((await readdir(data)).some((file) => file.startsWith(backupPrefix)));
+  const retained = await call('memory_get', { memoryId: id });
+  assert.equal(retained.id, id);
+  if (models) {
+    const retried = await call('memory_create', memory);
+    assert.equal(retried.id, id);
+    await waitForIndexed();
+    assert.notEqual(
+      dbValue('SELECT id FROM embedding_index_generations WHERE is_current = 1'),
+      generation,
+      'embedding profile change should automatically produce a new generation',
+    );
+    assert.deepEqual(await readdir(path.join(runtime, 'environments')), environments);
+    const priorSearch = await call(
+      'memory_search',
+      { query: 'lighthouse radio', mode: 'quality' },
+      previousClient,
+    );
+    assert.equal(priorSearch.results[0]?.id, id);
+    assert.equal(
+      priorSearch.degraded,
+      true,
+      'old process must not report a compatible active index',
+    );
+    const deferred = await call(
+      'memory_create',
+      {
+        title: 'Lighthouse spare supplies',
+        content: 'The lantern has a spare battery in the office cupboard.',
+      },
+      previousClient,
+    );
+    assert.equal(deferred.indexStatus, 'pending');
+    await waitForIndexed(2);
+    assert.equal(dbValue('SELECT index_status FROM memories WHERE id = ?', deferred.id), 'ready');
+    assert.equal(
+      (await readdir(path.join(runtime, 'workers'))).filter((file) => /^[a-f0-9]{24}$/u.test(file))
+        .length,
+      2,
+      'worker files should update without recreating the Python environment',
+    );
+  }
+  if (process.env.SIMPLE_MEMORY_PACKAGE_OUTPUT) {
+    await copyFile(tarball, process.env.SIMPLE_MEMORY_PACKAGE_OUTPUT);
+  }
+  console.log(
+    `Packed installation, data migration and ${models ? 'semantic' : 'lexical'} search passed`,
+  );
+} finally {
+  await client?.close();
+  await previousClient?.close();
+  if (registry) await new Promise((resolve) => registry.close(resolve));
+  await rm(temp, { recursive: true, force: true, maxRetries: 20, retryDelay: 200 });
+}

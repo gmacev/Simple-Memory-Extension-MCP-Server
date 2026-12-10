@@ -3,7 +3,11 @@ import { writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { createMemoryService } from './application/create-service.js';
 import { loadConfig, publicConfig } from './config.js';
+import { Logger } from './logger.js';
+import { managedModelRuntime } from './models/managed-runtime.js';
 import { backupDatabase, restoreDatabase } from './operations/database-operations.js';
+import { withDatabaseMaintenance, withEmbeddingUpgrade } from './operations/database-runtime.js';
+import { prepareSqliteBinaries } from './storage/sqlite.js';
 import { SIMPLE_MEMORY_VERSION } from './version.js';
 
 function print(value: unknown): void {
@@ -73,6 +77,7 @@ Usage:
     }
     throw new Error('Usage: memoryctl config validate | config show');
   }
+  prepareSqliteBinaries(config.dataDir);
   if (command === 'backup') {
     print(await backupDatabase(config.databasePath, subcommand && path.resolve(subcommand)));
     return;
@@ -90,7 +95,14 @@ Usage:
     (command === 'doctor' && config.modelsEnabled) ||
     (command === 'model' && subcommand === 'fetch') ||
     (command === 'embedding' && subcommand === 'upgrade' && config.modelsEnabled);
-  const service = createMemoryService(config, { forwardModelStderr: showsModelProgress });
+  const modelRuntime =
+    showsModelProgress || command === 'reindex'
+      ? managedModelRuntime(config, new Logger(config.logLevel))
+      : null;
+  await modelRuntime?.prepare();
+  const service = await withDatabaseMaintenance(config.databasePath, 'schema', () =>
+    createMemoryService(config, { forwardModelStderr: showsModelProgress, modelRuntime }),
+  );
   try {
     if (command === 'doctor') {
       const status = await service.status(false);
@@ -116,7 +128,9 @@ Usage:
     }
     if (command === 'embedding' && subcommand === 'upgrade') {
       print(
-        await withModelProgress((reportProgress) => service.upgradeEmbeddingIndex(reportProgress)),
+        await withEmbeddingUpgrade(config.databasePath, SIMPLE_MEMORY_VERSION, () =>
+          withModelProgress((reportProgress) => service.upgradeEmbeddingIndex(reportProgress)),
+        ),
       );
       return;
     }

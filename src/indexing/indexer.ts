@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import type { AppConfig } from '../config.js';
 import type { MemoryRecord, SegmentRecord } from '../domain/types.js';
 import type { Logger } from '../logger.js';
+import type { ManagedModelRuntime } from '../models/managed-runtime.js';
 import type { ModelClient } from '../models/model-client.js';
 import type { ClaimedIndexJob, MemoryStore } from '../storage/memory-store.js';
 import { createSegments } from './projector.js';
@@ -34,6 +35,7 @@ export class Indexer {
     private readonly store: MemoryStore,
     private readonly models: ModelClient,
     private readonly logger: Logger,
+    private readonly modelRuntime: ManagedModelRuntime | null = null,
   ) {}
 
   private async exactTokenize(segments: SegmentRecord[]): Promise<SegmentRecord[]> {
@@ -88,8 +90,18 @@ export class Indexer {
     alreadyClaimed = false,
     preparedRecord?: MemoryRecord,
     claimedJob?: ClaimedIndexJob,
+    signal?: AbortSignal,
   ): Promise<MemoryRecord> {
-    if (!alreadyClaimed) this.store.markRevisionIndexRunning(revisionId);
+    const wrongProfile = this.modelRuntime !== null && !this.store.acceptsEmbeddingProfile();
+    const deferModels =
+      !alreadyClaimed &&
+      this.modelRuntime !== null &&
+      (this.modelRuntime.status !== 'ready' || wrongProfile);
+    if (wrongProfile && alreadyClaimed) {
+      this.store.deferIndexJob(revisionId);
+      return this.store.revisionForIndex(revisionId);
+    }
+    if (!alreadyClaimed && !deferModels) this.store.markRevisionIndexRunning(revisionId);
     const record = preparedRecord ?? this.store.revisionForIndex(revisionId);
     const requiresSemanticIndex = claimedJob?.embeddingGenerationId != null;
     let segments = requiresSemanticIndex ? this.store.segmentsForRevision(revisionId) : [];
@@ -105,15 +117,26 @@ export class Indexer {
         metadata: record.revision.metadata,
         sources: record.revision.sources,
       });
-      try {
-        segments = await this.exactTokenize(segments);
-      } catch (error) {
-        this.logger.warn('Exact model token counting failed; retaining deterministic estimates', {
-          revisionId,
-          error: String(error),
-        });
+      if (!deferModels) {
+        try {
+          segments = await this.exactTokenize(segments);
+        } catch (error) {
+          signal?.throwIfAborted();
+          this.logger.warn('Exact model token counting failed; retaining deterministic estimates', {
+            revisionId,
+            error: String(error),
+          });
+        }
       }
-      this.store.indexSegments(revisionId, segments, record.revision.title, record.revision.tags);
+      this.store.indexSegments(revisionId, segments, record.revision.title, record.revision.tags, {
+        preserveExisting: deferModels,
+        requireActiveProfile: this.modelRuntime !== null,
+      });
+    }
+    if (deferModels) return this.store.revisionForIndex(revisionId);
+    if (this.modelRuntime && !this.store.acceptsEmbeddingProfile()) {
+      this.store.deferIndexJob(revisionId);
+      return this.store.revisionForIndex(revisionId);
     }
     if (!this.config.modelsEnabled || !this.store.vectorAvailable) {
       const error = 'Semantic models or sqlite-vec are unavailable';
@@ -130,6 +153,7 @@ export class Indexer {
     }
     try {
       const vectors = await this.models.embedDocuments(segments.map((segment) => segment.text));
+      signal?.throwIfAborted();
       for (const vector of vectors) {
         if (vector.length !== this.config.embeddingDimension) {
           throw new Error(
@@ -138,6 +162,7 @@ export class Indexer {
         }
       }
       const profile = await this.models.embeddingProfile();
+      signal?.throwIfAborted();
       if (profile.embedding_dimension !== this.config.embeddingDimension) {
         throw new Error(
           `Embedding model reports dimension ${String(profile.embedding_dimension)}; expected ${this.config.embeddingDimension}`,
@@ -158,14 +183,19 @@ export class Indexer {
           `Embedding generation ${claimedJob.embeddingGenerationId} does not match loaded model profile ${modelProfileId}`,
         );
       }
-      this.store.indexVectors(segments, vectors, modelProfileId);
+      if (!this.store.indexVectors(segments, vectors, modelProfileId, this.modelRuntime !== null)) {
+        this.store.deferIndexJob(revisionId);
+        return this.store.revisionForIndex(revisionId);
+      }
       this.store.markIndexStatus(
         revisionId,
         'ready',
         undefined,
         claimedJob ? { id: claimedJob.id, status: 'complete' } : undefined,
+        this.modelRuntime !== null,
       );
     } catch (error) {
+      signal?.throwIfAborted();
       this.logger.warn('Semantic indexing degraded; lexical index remains available', {
         revisionId,
         error: String(error),
@@ -177,6 +207,7 @@ export class Indexer {
         claimedJob
           ? { id: claimedJob.id, status: requiresSemanticIndex ? 'failed' : 'complete' }
           : undefined,
+        this.modelRuntime !== null,
       );
       if (requiresSemanticIndex) throw error;
     }
@@ -189,11 +220,13 @@ export class Indexer {
       embeddingGenerationId?: string;
       includeEmbeddingGenerations?: boolean;
       onProgress?: (indexed: number, failed: number) => void;
+      signal?: AbortSignal;
     } = {},
   ): Promise<{ indexed: number; failed: number }> {
     let indexed = 0;
     let failed = 0;
-    while (true) {
+    while (!options.signal?.aborted) {
+      if (this.modelRuntime && !this.store.acceptsEmbeddingProfile()) break;
       const job = this.store.claimNextPendingRevision(createdBefore, {
         ...(options.embeddingGenerationId
           ? { embeddingGenerationId: options.embeddingGenerationId }
@@ -203,9 +236,13 @@ export class Indexer {
       });
       if (!job) break;
       try {
-        await this.indexRevision(job.revisionId, true, undefined, job);
+        await this.indexRevision(job.revisionId, true, undefined, job, options.signal);
         indexed += 1;
       } catch (error) {
+        if (options.signal?.aborted) {
+          this.store.releaseClaimedIndexJob(job.id);
+          break;
+        }
         failed += 1;
         if (job.embeddingGenerationId) {
           this.store.failClaimedIndexJob(job.id, String(error));

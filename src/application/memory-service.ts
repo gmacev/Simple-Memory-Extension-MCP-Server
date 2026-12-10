@@ -16,12 +16,13 @@ import type {
 } from '../domain/types.js';
 import type { Indexer } from '../indexing/indexer.js';
 import type { Logger } from '../logger.js';
+import type { ManagedModelRuntime } from '../models/managed-runtime.js';
 import type { ModelClient } from '../models/model-client.js';
 import type { SearchEngine } from '../retrieval/search-engine.js';
-import type {
-  EmbeddingGenerationProgress,
-  EmbeddingIndexProfile,
-  MemoryStore,
+import {
+  configuredEmbeddingProfile,
+  type EmbeddingGenerationProgress,
+  type MemoryStore,
 } from '../storage/memory-store.js';
 import { compileSchema } from '../validation.js';
 
@@ -90,6 +91,7 @@ export class MemoryService {
     private readonly searchEngine: SearchEngine,
     private readonly models: ModelClient,
     private readonly logger: Logger,
+    private readonly modelRuntime: ManagedModelRuntime | null = null,
   ) {}
 
   public createSpace(input: {
@@ -295,6 +297,7 @@ export class MemoryService {
       if (rerankSet.length > 0) {
         try {
           if (!this.config.modelsEnabled) throw new Error('Model inference is disabled');
+          this.modelRuntime?.requireReady();
           const scores = await this.models.rerank(
             query,
             rerankSet.map((entry) => traversalRerankDocument(entry)),
@@ -368,12 +371,14 @@ export class MemoryService {
     let modelError: string | undefined;
     if (probeModels && this.config.modelsEnabled) {
       try {
+        this.modelRuntime?.requireReady();
         modelHealth = await this.models.health();
       } catch (error) {
         modelError = String(error);
       }
     }
     const storageStatus = this.store.status(options.spaceIds);
+    const runtimeStatus = this.modelRuntime ? { modelRuntime: this.modelRuntime.status } : {};
     if (!options.includeDetails && !probeModels) {
       const memories = z
         .object({
@@ -390,6 +395,7 @@ export class MemoryService {
         memories,
         pendingJobs: storageStatus.pendingJobs,
         modelsEnabled: this.config.modelsEnabled,
+        ...runtimeStatus,
       };
     }
     if (options.administrative === false) {
@@ -405,11 +411,13 @@ export class MemoryService {
         logicalKeys: storageStatus.logicalKeys,
         merges: storageStatus.merges,
         modelsEnabled: this.config.modelsEnabled,
+        ...runtimeStatus,
       };
     }
     const result: Record<string, unknown> = {
       ...storageStatus,
       modelsEnabled: this.config.modelsEnabled,
+      ...runtimeStatus,
       modelLauncherPid: this.models.launcherPid,
       modelWorkerPid: this.models.workerPid,
       modelWorkerStarts: this.models.processStarts,
@@ -420,12 +428,17 @@ export class MemoryService {
     return result;
   }
 
-  public async reindexPending(createdBefore?: string): ReturnType<Indexer['indexPending']> {
+  public async reindexPending(
+    createdBefore?: string,
+    signal?: AbortSignal,
+  ): ReturnType<Indexer['indexPending']> {
+    const cancellation = signal ? { signal } : {};
     const ordinary = await this.indexer.indexPending(createdBefore, {
       includeEmbeddingGenerations: false,
+      ...cancellation,
     });
     const configuredGeneration = this.store.embeddingGenerationProgress(
-      this.configuredEmbeddingProfile(),
+      configuredEmbeddingProfile(this.config),
     );
     const recovered =
       this.config.modelsEnabled &&
@@ -433,6 +446,7 @@ export class MemoryService {
       configuredGeneration.status === 'running'
         ? await this.indexer.indexPending(createdBefore, {
             embeddingGenerationId: configuredGeneration.id,
+            ...cancellation,
           })
         : { indexed: 0, failed: 0 };
     const result = {
@@ -447,10 +461,14 @@ export class MemoryService {
     return this.store.migrationStatus();
   }
 
+  public hasPendingIndexWork(): boolean {
+    return this.store.acceptsEmbeddingProfile() && this.store.hasPendingOrdinaryIndexJobs();
+  }
+
   public async readiness(): Promise<ReturnType<MemoryStore['readiness']>> {
     const readiness = this.store.readiness(
       this.config.modelsEnabled,
-      this.configuredEmbeddingProfile(),
+      configuredEmbeddingProfile(this.config),
     );
     if (!readiness.ready || !this.config.modelsEnabled) return readiness;
 
@@ -478,25 +496,16 @@ export class MemoryService {
     return { queued, ...(await this.indexer.indexPending()) };
   }
 
-  private configuredEmbeddingProfile(): EmbeddingIndexProfile {
-    return {
-      provider: 'huggingface',
-      model: this.config.embeddingModel,
-      modelRevision: this.config.embeddingRevision,
-      dimensions: this.config.embeddingDimension,
-      instructionHash: createHash('sha256').update(this.config.queryInstruction).digest('hex'),
-    };
-  }
-
   public async upgradeEmbeddingIndex(
     reportProgress: (message: string) => void = () => undefined,
+    signal?: AbortSignal,
   ): Promise<{
     required: boolean;
     indexed: number;
     failed: number;
     generation: EmbeddingGenerationProgress;
   }> {
-    const configuredProfile = this.configuredEmbeddingProfile();
+    const configuredProfile = configuredEmbeddingProfile(this.config);
     const existing = this.store.embeddingGenerationProgress(configuredProfile);
     if (existing?.status === 'complete' && existing.isCurrent) {
       reportProgress(
@@ -508,7 +517,7 @@ export class MemoryService {
     const revisionCount = this.store.retainedRevisionCount();
     if (!this.config.modelsEnabled && revisionCount > 0) {
       throw new Error(
-        'The existing database requires a semantic index upgrade. Rerun npm run update without --skip-models before restarting MCP clients.',
+        'The existing database requires a semantic index upgrade with local models enabled.',
       );
     }
 
@@ -531,6 +540,7 @@ export class MemoryService {
       }
     }
 
+    signal?.throwIfAborted();
     const prepared = this.store.prepareEmbeddingGeneration(configuredProfile);
     reportProgress(
       prepared.total === 0
@@ -541,6 +551,7 @@ export class MemoryService {
     const result = this.config.modelsEnabled
       ? await this.indexer.indexPending(undefined, {
           embeddingGenerationId: prepared.id,
+          ...(signal ? { signal } : {}),
           onProgress: (indexed, failed) => {
             const completed = prepared.completed + indexed;
             const processed = completed + failed;
@@ -553,10 +564,11 @@ export class MemoryService {
           },
         })
       : { indexed: 0, failed: 0 };
+    signal?.throwIfAborted();
     const generation = this.store.finishEmbeddingGeneration(configuredProfile);
     if (generation.status !== 'complete') {
       throw new Error(
-        `Semantic index upgrade remains incomplete (${String(generation.failed)} failed, ${String(generation.pending + generation.running)} pending). Rerun npm run update to resume.`,
+        `Semantic index upgrade remains incomplete (${String(generation.failed)} failed, ${String(generation.pending + generation.running)} pending).`,
       );
     }
     reportProgress('Semantic index upgrade complete; future updates will reuse this generation');
@@ -604,7 +616,11 @@ export class MemoryService {
   }
 
   public async close(): Promise<void> {
-    await this.models.stop();
+    await this.stopModels();
     this.store.close();
+  }
+
+  public stopModels(): Promise<void> {
+    return this.models.stop();
   }
 }

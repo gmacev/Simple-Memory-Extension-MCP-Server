@@ -47,7 +47,7 @@ Model files are stored separately in the standard Hugging Face cache.
 - Install Node.js 22 or newer with npm. We recommend the current Node.js LTS and npm 11.16 or newer.
 - Add the command below to your MCP client. Simple Memory downloads uv, a private Python runtime, Python dependencies, and the pinned models as needed. The first launch requires internet access and may take several minutes. You can connect and use lexical recall while the local models are being prepared.
 - The private Python lives under the Simple Memory data directory. It uses no global installer or administrator permissions.
-- Supported packaged targets are Windows x64, macOS Apple Silicon and Intel, and Linux glibc x64 and ARM64.
+- Supported packaged targets are Windows x64, Linux glibc x64 and ARM64, Intel macOS, and Apple Silicon on macOS 14 or newer.
 
 ## Updating
 

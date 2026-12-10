@@ -37,6 +37,13 @@ function packPackage(cwd = process.cwd(), extraArguments = []) {
   return pack;
 }
 
+async function changePackedFile(file, pattern, replacement) {
+  const original = await readFile(file, 'utf8');
+  const modified = original.replace(pattern, replacement);
+  assert.notEqual(modified, original, `Could not update package fixture ${file}`);
+  await writeFile(file, modified);
+}
+
 async function stageUpgrade(original) {
   const fixture = path.join(temp, 'upgrade-fixture');
   for (const { path: file } of original.files) {
@@ -49,23 +56,30 @@ async function stageUpgrade(original) {
   manifest.version = inc(manifest.version, 'patch');
   assert.ok(manifest.version, 'package version must be valid semver');
   await writeFile(manifestPath, JSON.stringify(manifest));
-  const runtimeVersion = path.join(fixture, 'dist', 'version.js');
-  await writeFile(
-    runtimeVersion,
-    (await readFile(runtimeVersion, 'utf8')).replace(original.version, manifest.version),
+  await changePackedFile(
+    path.join(fixture, 'dist', 'version.js'),
+    original.version,
+    manifest.version,
   );
   const worker = path.join(fixture, 'python', 'src', 'simple_memory_models', '__init__.py');
   await writeFile(
     worker,
     `${await readFile(worker, 'utf8')}\n# Updated worker in the package probe\n`,
   );
-  const configPath = path.join(fixture, 'dist', 'config.js');
-  await writeFile(
-    configPath,
-    (await readFile(configPath, 'utf8')).replace(
-      'Given a memory query, retrieve stored information useful for answering the query or guiding an action.',
-      'Look up useful recorded facts and evidence.',
-    ),
+  await changePackedFile(
+    path.join(fixture, 'dist', 'config.js'),
+    /^export const DEFAULT_QUERY_INSTRUCTION = [^\r\n]+$/mu,
+    "export const DEFAULT_QUERY_INSTRUCTION = 'Look up useful recorded facts and evidence.';",
+  );
+  await changePackedFile(
+    path.join(fixture, 'dist', 'storage', 'migrations', 'index.js'),
+    'export const currentSchemaVersion =',
+    `migrations.push({
+      version: migrations.at(-1).version + 1,
+      name: 'package-probe-upgrade',
+      sql: 'CREATE TABLE package_probe_upgrade (id INTEGER PRIMARY KEY);',
+    });
+    export const currentSchemaVersion =`,
   );
   return { pack: packPackage(fixture, ['--ignore-scripts']), manifest };
 }
@@ -175,22 +189,6 @@ function dbValue(sql, ...bindings) {
   }
 }
 
-function simulatePreviousSchema() {
-  const db = new Database(database);
-  try {
-    db.exec(`
-      DROP TRIGGER memory_phrase_insert;
-      DROP TRIGGER memory_phrase_delete;
-      DROP TRIGGER memory_phrase_update;
-      DROP TABLE memory_phrase_fts;
-      DROP TABLE memory_phrase_documents;
-      DELETE FROM schema_migrations WHERE version = 13;
-    `);
-  } finally {
-    db.close();
-  }
-}
-
 try {
   const pack = packPackage();
   const files = pack.files.map((file) => file.path);
@@ -228,8 +226,13 @@ try {
   if (models) {
     await waitForIndexed();
     const privatePython = await readdir(path.join(runtime, 'tools', 'python'));
+    const pythonVersion = (await readFile('python/.python-version', 'utf8')).trim();
+    const interpreterPrefix = `cpython-${pythonVersion}`;
     assert.ok(
-      privatePython.some((name) => name.startsWith('cpython-3.12.')),
+      privatePython.some(
+        (name) =>
+          name.startsWith(`${interpreterPrefix}.`) || name.startsWith(`${interpreterPrefix}-`),
+      ),
       'launch should automatically install a private CPython runtime',
     );
     const semantic = await call('memory_search', {
@@ -246,13 +249,17 @@ try {
     ? dbValue('SELECT id FROM embedding_index_generations WHERE is_current = 1')
     : undefined;
   const environments = models ? await readdir(path.join(runtime, 'environments')) : [];
-  simulatePreviousSchema();
   distribution.promote(upgrade.pack.version);
   await connect(distribution, { HF_HUB_OFFLINE: '1' });
   assert.equal(client.getServerVersion()?.version, upgrade.pack.version);
   const upgraded = await call('memory_status');
-  assert.equal(upgraded.schemaVersion, 13);
-  assert.ok((await readdir(data)).some((file) => file.startsWith('memory.db.backup-v12-to-v13-')));
+  assert.equal(upgraded.schemaVersion, initial.schemaVersion + 1);
+  assert.equal(
+    dbValue('SELECT name FROM schema_migrations WHERE version = ?', upgraded.schemaVersion),
+    'package-probe-upgrade',
+  );
+  const backupPrefix = `memory.db.backup-v${initial.schemaVersion}-to-v${upgraded.schemaVersion}-`;
+  assert.ok((await readdir(data)).some((file) => file.startsWith(backupPrefix)));
   const retained = await call('memory_get', { memoryId: id });
   assert.equal(retained.id, id);
   if (models) {

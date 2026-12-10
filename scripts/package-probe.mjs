@@ -145,12 +145,16 @@ async function call(name, arguments_ = {}, target = client) {
   return result.structuredContent;
 }
 
-async function waitForIndexed() {
+async function waitForIndexed(minimumIndexed = 1) {
   const expires = Date.now() + deadlineMs;
   while (Date.now() < expires) {
     const status = await call('memory_status');
     assert.notEqual(status.modelRuntime, 'failed', 'automatic model setup failed');
-    if (status.modelRuntime === 'ready' && status.memories.indexed > 0 && !status.pendingJobs) {
+    if (
+      status.modelRuntime === 'ready' &&
+      status.memories.indexed >= minimumIndexed &&
+      !status.pendingJobs
+    ) {
       return;
     }
     await delay(500);
@@ -273,7 +277,7 @@ try {
       previousClient,
     );
     assert.equal(deferred.indexStatus, 'pending');
-    await waitForIndexed();
+    await waitForIndexed(2);
     assert.equal((await call('memory_get', { memoryId: deferred.id })).indexStatus, 'ready');
     assert.equal(
       (await readdir(path.join(runtime, 'workers'))).filter((file) => /^[a-f0-9]{24}$/u.test(file))

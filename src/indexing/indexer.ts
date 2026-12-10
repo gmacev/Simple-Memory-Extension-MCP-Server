@@ -90,6 +90,7 @@ export class Indexer {
     alreadyClaimed = false,
     preparedRecord?: MemoryRecord,
     claimedJob?: ClaimedIndexJob,
+    signal?: AbortSignal,
   ): Promise<MemoryRecord> {
     const wrongProfile = this.modelRuntime !== null && !this.store.acceptsEmbeddingProfile();
     const deferModels =
@@ -120,6 +121,7 @@ export class Indexer {
         try {
           segments = await this.exactTokenize(segments);
         } catch (error) {
+          signal?.throwIfAborted();
           this.logger.warn('Exact model token counting failed; retaining deterministic estimates', {
             revisionId,
             error: String(error),
@@ -151,6 +153,7 @@ export class Indexer {
     }
     try {
       const vectors = await this.models.embedDocuments(segments.map((segment) => segment.text));
+      signal?.throwIfAborted();
       for (const vector of vectors) {
         if (vector.length !== this.config.embeddingDimension) {
           throw new Error(
@@ -159,6 +162,7 @@ export class Indexer {
         }
       }
       const profile = await this.models.embeddingProfile();
+      signal?.throwIfAborted();
       if (profile.embedding_dimension !== this.config.embeddingDimension) {
         throw new Error(
           `Embedding model reports dimension ${String(profile.embedding_dimension)}; expected ${this.config.embeddingDimension}`,
@@ -191,6 +195,7 @@ export class Indexer {
         this.modelRuntime !== null,
       );
     } catch (error) {
+      signal?.throwIfAborted();
       this.logger.warn('Semantic indexing degraded; lexical index remains available', {
         revisionId,
         error: String(error),
@@ -231,9 +236,13 @@ export class Indexer {
       });
       if (!job) break;
       try {
-        await this.indexRevision(job.revisionId, true, undefined, job);
+        await this.indexRevision(job.revisionId, true, undefined, job, options.signal);
         indexed += 1;
       } catch (error) {
+        if (options.signal?.aborted) {
+          this.store.releaseClaimedIndexJob(job.id);
+          break;
+        }
         failed += 1;
         if (job.embeddingGenerationId) {
           this.store.failClaimedIndexJob(job.id, String(error));

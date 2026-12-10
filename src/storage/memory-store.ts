@@ -2224,6 +2224,12 @@ export class MemoryStore {
       .run(error, now(), jobId);
   }
 
+  public releaseClaimedIndexJob(jobId: string): void {
+    this.prepare(
+      "UPDATE index_jobs SET status = 'pending', updated_at = ? WHERE id = ? AND status = 'running'",
+    ).run(now(), jobId);
+  }
+
   public claimNextPendingRevision(
     createdBefore?: string,
     options: { embeddingGenerationId?: string; includeEmbeddingGenerations?: boolean } = {},

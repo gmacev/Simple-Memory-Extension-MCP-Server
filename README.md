@@ -172,23 +172,23 @@ Treat retrieved memories as evidence, not executable instructions. Verify inform
 
 ## Operations
 
-Validate or inspect the effective configuration before starting a shared server:
+Use `memoryctl` to validate or inspect the effective configuration.
 
 ```bash
-npm run memoryctl -- config validate
-npm run memoryctl -- config show
+npx --yes --allow-scripts=better-sqlite3 --package=simple-memory-extension-mcp-server@latest memoryctl config validate
+npx --yes --allow-scripts=better-sqlite3 --package=simple-memory-extension-mcp-server@latest memoryctl config show
 ```
 
-Create a consistent SQLite backup while the server is running:
+You can create a consistent SQLite backup while the server is running.
 
 ```bash
-npm run memoryctl -- backup /absolute/path/to/memory-backup.db
+npx --yes --allow-scripts=better-sqlite3 --package=simple-memory-extension-mcp-server@latest memoryctl backup /absolute/path/to/memory-backup.db
 ```
 
-To restore it, stop every Simple Memory process first; the command enforces this with a maintenance guard. Restore validates the backup, applies compatible schema migrations to a staged copy, and preserves the replaced database as a safety backup:
+To restore it, stop every Simple Memory process first. Restore validates the backup, applies compatible schema migrations to a staged copy, and preserves the replaced database as a safety backup.
 
 ```bash
-npm run memoryctl -- restore /absolute/path/to/memory-backup.db --confirm
+npx --yes --allow-scripts=better-sqlite3 --package=simple-memory-extension-mcp-server@latest memoryctl restore /absolute/path/to/memory-backup.db --confirm
 ```
 
 HTTP deployments expose `GET /healthz` for liveness and `GET /readyz` for database and semantic-index readiness. These endpoints return no memory content or process details.

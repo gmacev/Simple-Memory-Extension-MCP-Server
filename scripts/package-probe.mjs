@@ -162,11 +162,14 @@ async function waitForIndexed(minimumIndexed = 1) {
   assert.fail('Timed out waiting for the packaged server to finish indexing');
 }
 
-function dbValue(sql) {
+function dbValue(sql, ...bindings) {
   const db = new Database(database, { readonly: true });
   try {
     sqliteVec.load(db);
-    return db.prepare(sql).pluck().get();
+    return db
+      .prepare(sql)
+      .pluck()
+      .get(...bindings);
   } finally {
     db.close();
   }
@@ -278,7 +281,7 @@ try {
     );
     assert.equal(deferred.indexStatus, 'pending');
     await waitForIndexed(2);
-    assert.equal((await call('memory_get', { memoryId: deferred.id })).indexStatus, 'ready');
+    assert.equal(dbValue('SELECT index_status FROM memories WHERE id = ?', deferred.id), 'ready');
     assert.equal(
       (await readdir(path.join(runtime, 'workers'))).filter((file) => /^[a-f0-9]{24}$/u.test(file))
         .length,

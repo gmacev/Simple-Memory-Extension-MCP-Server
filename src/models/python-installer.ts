@@ -4,6 +4,7 @@ import { access, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { unzipSync } from 'fflate';
+import { EnvHttpProxyAgent, fetch } from 'undici';
 import * as z from 'zod/v4';
 import type { Logger } from '../logger.js';
 
@@ -15,10 +16,48 @@ const wheelManifest = z.object({
     z.object({
       url: z.string().url(),
       sha256: z.string().regex(/^[a-f0-9]{64}$/u),
-      size: z.number().int().positive(),
+      size: z
+        .number()
+        .int()
+        .positive()
+        .max(80 * 1024 * 1024),
     }),
   ),
 });
+type UvWheel = z.infer<typeof wheelManifest>['wheels'][string];
+
+async function downloadWheel(wheel: UvWheel, signal?: AbortSignal): Promise<Uint8Array> {
+  const timeout = AbortSignal.timeout(120_000);
+  const dispatcher = new EnvHttpProxyAgent();
+  try {
+    const response = await fetch(wheel.url, {
+      dispatcher,
+      signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+    });
+    if (!response.ok || !response.body) {
+      throw new Error(`Could not download uv (HTTP ${response.status})`);
+    }
+    const payload = new Uint8Array(wheel.size);
+    const reader = response.body.getReader();
+    let written = 0;
+    for (let chunk = await reader.read(); !chunk.done; chunk = await reader.read()) {
+      if (chunk.value.length > payload.length - written) {
+        throw new Error('The downloaded uv wheel exceeds its declared size');
+      }
+      payload.set(chunk.value, written);
+      written += chunk.value.length;
+    }
+    if (
+      written !== wheel.size ||
+      createHash('sha256').update(payload).digest('hex') !== wheel.sha256
+    ) {
+      throw new Error('The downloaded uv wheel failed its integrity check');
+    }
+    return payload;
+  } finally {
+    await dispatcher.destroy();
+  }
+}
 
 async function exists(file: string): Promise<boolean> {
   try {
@@ -49,18 +88,7 @@ async function installUv(
   if (await exists(executable)) return executable;
 
   logger.info(`Downloading uv ${manifest.version}`);
-  const timeout = AbortSignal.timeout(120_000);
-  const response = await fetch(wheel.url, {
-    signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
-  });
-  if (!response.ok) throw new Error(`Could not download uv (HTTP ${response.status})`);
-  const payload = new Uint8Array(await response.arrayBuffer());
-  if (
-    payload.length !== wheel.size ||
-    createHash('sha256').update(payload).digest('hex') !== wheel.sha256
-  ) {
-    throw new Error('The downloaded uv wheel failed its integrity check');
-  }
+  const payload = await downloadWheel(wheel, signal);
   const binaries = Object.values(
     unzipSync(payload, {
       filter: ({ name }) => name.endsWith(`.data/scripts/${filename}`),

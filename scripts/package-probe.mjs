@@ -264,6 +264,17 @@ try {
       true,
       'old process must not report a compatible active index',
     );
+    const deferred = await call(
+      'memory_create',
+      {
+        title: 'Lighthouse spare supplies',
+        content: 'The lantern has a spare battery in the office cupboard.',
+      },
+      previousClient,
+    );
+    assert.equal(deferred.indexStatus, 'pending');
+    await waitForIndexed();
+    assert.equal((await call('memory_get', { memoryId: deferred.id })).indexStatus, 'ready');
     assert.equal(
       (await readdir(path.join(runtime, 'workers'))).filter((file) => /^[a-f0-9]{24}$/u.test(file))
         .length,

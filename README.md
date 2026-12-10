@@ -52,7 +52,9 @@ Model files are stored separately in the standard Hugging Face cache.
 
 The next time your MCP client starts Simple Memory, npm checks the published `latest` tag. The server reuses the local model environment when compatible, applies any database migrations with a backup, and rebuilds the semantic index in the background when the embedding profile changes.
 
-If you already use a checkout-based launch command, replace that entry with the npm command once. Keep any existing `SIMPLE_MEMORY_DATA_DIR` or `SIMPLE_MEMORY_DB_PATH` setting so the server opens the same database. Keep any Hugging Face cache settings too. The new install reuses downloaded weights for the same revisions and creates its own Python environment.
+If you already use a checkout-based launch command, stop the old server and replace that entry with the npm command once. Keep any existing `SIMPLE_MEMORY_DATA_DIR` or `SIMPLE_MEMORY_DB_PATH` setting so the server opens the same database. Keep any Hugging Face cache settings too. The new install reuses downloaded weights for the same revisions and creates its own Python environment.
+
+When several MCP clients share a database, use the same embedding settings in each client.
 
 ## Connect your agent
 

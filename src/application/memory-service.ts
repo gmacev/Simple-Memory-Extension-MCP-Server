@@ -461,6 +461,10 @@ export class MemoryService {
     return this.store.migrationStatus();
   }
 
+  public hasPendingIndexWork(): boolean {
+    return this.store.acceptsEmbeddingProfile() && this.store.hasPendingOrdinaryIndexJobs();
+  }
+
   public async readiness(): Promise<ReturnType<MemoryStore['readiness']>> {
     const readiness = this.store.readiness(
       this.config.modelsEnabled,

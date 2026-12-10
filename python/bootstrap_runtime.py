@@ -206,10 +206,11 @@ def prune_unused(current):
                 )
             ):
                 continue
+            candidate.with_suffix(".ready").unlink(missing_ok=True)
+            (candidate / ".ready").unlink(missing_ok=True)
             shutil.rmtree(candidate)
             if leases.is_dir():
                 shutil.rmtree(leases)
-            candidate.with_suffix(".ready").unlink(missing_ok=True)
 
 
 def worker_sources(root, pid):
@@ -296,6 +297,8 @@ def provision(root, pid):
                         "if 'marker' not in d or Marker(d['marker']).evaluate()))",
                         json.dumps(torch),
                     ],
+                    stdin=subprocess.DEVNULL,
+                    timeout=30,
                     text=True,
                 ).strip()
                 report(f"Selecting PyTorch backend ({backend})")

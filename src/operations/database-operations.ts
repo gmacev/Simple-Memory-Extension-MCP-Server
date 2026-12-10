@@ -5,7 +5,7 @@ import type { AppConfig } from '../config.js';
 import { Logger } from '../logger.js';
 import { applyMigrations } from '../storage/migrations/index.js';
 import { loadVectorExtension, openDatabase } from '../storage/sqlite.js';
-import { acquireDatabaseRestoreLease } from './database-runtime.js';
+import { acquireDatabaseRestoreLease, resetEmbeddingRelease } from './database-runtime.js';
 
 export interface DatabaseBackupResult {
   path: string;
@@ -222,6 +222,7 @@ export async function restoreDatabase(
       });
     }
 
+    await resetEmbeddingRelease(target);
     return { restoredFrom: source, databasePath: target, safetyBackupPath, schemaVersion };
   } finally {
     await restoreLease.release();

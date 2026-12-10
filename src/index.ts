@@ -40,11 +40,11 @@ async function main(): Promise<void> {
     const prepareAndIndex = async () => {
       if (!modelRuntime) return service.reindexPending(startupIndexCutoff);
       await modelRuntime.prepare(startup.signal);
+      await modelRuntime.warmOnChange((progress) => service.warmModels(progress));
       return withEmbeddingUpgrade(
         config.databasePath,
         SIMPLE_MEMORY_VERSION,
         async () => {
-          await modelRuntime.warmOnChange((progress) => service.warmModels(progress));
           startup.signal.throwIfAborted();
           await service.upgradeEmbeddingIndex((message) => logger.info(message), startup.signal);
           modelRuntime.markReady();
@@ -65,9 +65,14 @@ async function main(): Promise<void> {
       }
     };
     pendingIndexDrain = retryPreparation()
-      .then(({ indexed, failed }) => {
+      .then(async ({ indexed, failed }) => {
         if (indexed > 0 || failed > 0) {
           logger.info('Finished recovered indexing work', { indexed, failed });
+        }
+        while (modelRuntime && !startup.signal.aborted) {
+          await delay(5_000, undefined, { signal: startup.signal, ref: false });
+          if (service.hasPendingIndexWork())
+            await service.reindexPending(undefined, startup.signal);
         }
       })
       .catch((error: unknown) => {

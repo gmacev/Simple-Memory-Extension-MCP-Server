@@ -13,6 +13,14 @@ function runtimeDirectory(databasePath: string): string {
   return `${path.resolve(databasePath)}.runtime`;
 }
 
+function embeddingReleaseMarker(databasePath: string): string {
+  return path.join(runtimeDirectory(databasePath), 'embedding-release');
+}
+
+export async function resetEmbeddingRelease(databasePath: string): Promise<void> {
+  await rm(embeddingReleaseMarker(databasePath), { force: true });
+}
+
 export async function withDatabaseMaintenance<T>(
   databasePath: string,
   operation: 'schema' | 'embedding',
@@ -51,7 +59,7 @@ export async function withEmbeddingUpgrade<T>(
     databasePath,
     'embedding',
     async () => {
-      const marker = path.join(runtimeDirectory(databasePath), 'embedding-release');
+      const marker = embeddingReleaseMarker(databasePath);
       let previous: string | undefined;
       try {
         previous = (await readFile(marker, 'utf8')).trim();

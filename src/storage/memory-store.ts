@@ -2197,6 +2197,14 @@ export class MemoryStore {
     ).run(now(), revisionId);
   }
 
+  public hasPendingOrdinaryIndexJobs(): boolean {
+    return Boolean(
+      this.getRow(
+        "SELECT 1 FROM index_jobs WHERE status = 'pending' AND embedding_generation_id IS NULL LIMIT 1",
+      ),
+    );
+  }
+
   public markRevisionIndexRunning(revisionId: string): void {
     this.database
       .prepare(

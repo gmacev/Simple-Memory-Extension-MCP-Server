@@ -210,6 +210,10 @@ def provision(root, pid):
         if not ready.is_file() or not python.is_file():
             uv = os.environ["SIMPLE_MEMORY_UV"]
             env = {**os.environ, "UV_PROJECT_ENVIRONMENT": str(environment)}
+            if WINDOWS:
+                # uv can route a new venv's launchers through the managed Python
+                # junction even when given the patch-level executable.
+                run([sys.executable, "-I", "-m", "venv", "--without-pip", "--clear", environment])
             sync = [
                 uv,
                 "sync",

@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { access, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { access, mkdir, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { unzipSync } from 'fflate';
@@ -115,6 +115,43 @@ async function installUv(
   return executable;
 }
 
+async function findWindowsPython(
+  directory: string,
+  version: string,
+  options: {
+    env: NodeJS.ProcessEnv;
+    signal: AbortSignal | undefined;
+    windowsHide: boolean;
+  },
+): Promise<string | undefined> {
+  const arch = process.arch === 'x64' ? 'x86_64' : 'aarch64';
+  const prefix = `cpython-${version}.`;
+  const suffix = `-windows-${arch}-none`;
+  const entries = (await exists(directory))
+    ? await readdir(directory, { withFileTypes: true })
+    : [];
+  const candidates = entries.flatMap((entry) => {
+    if (!entry.isDirectory() || !entry.name.startsWith(prefix) || !entry.name.endsWith(suffix))
+      return [];
+    const patch = entry.name.slice(prefix.length, -suffix.length);
+    return /^\d+$/u.test(patch) ? [{ directory: entry.name, patch: Number(patch) }] : [];
+  });
+  for (const candidate of candidates.sort((a, b) => b.patch - a.patch)) {
+    const python = path.join(directory, candidate.directory, 'python.exe');
+    try {
+      const { stdout } = await exec(
+        python,
+        ['-I', '-c', 'import sys, venv; print(sys.implementation.name, sys.version.split()[0])'],
+        { ...options, timeout: 15_000 },
+      );
+      if (stdout.trim() === `cpython ${version}.${candidate.patch}`) return python;
+    } catch {
+      options.signal?.throwIfAborted();
+    }
+  }
+  return undefined;
+}
+
 export async function preparePrivatePython(
   root: string,
   project: string,
@@ -130,6 +167,37 @@ export async function preparePrivatePython(
   };
   const options = { env, signal, windowsHide: true, timeout: 300_000 };
   const request = `cpython@${version}`;
+  const install = ['python', 'install', '--no-config', '--no-bin'];
+  if (process.platform === 'win32') {
+    // uv's minor-version junction can be inaccessible under MSIX AppData virtualization.
+    // Bootstrap and uv sync both accept the patch-level executable directly.
+    const directory = env.UV_PYTHON_INSTALL_DIR;
+    const existing = await findWindowsPython(directory, version, options);
+    if (existing) return { python: existing, uv, env };
+
+    logger.info(`Downloading a private Python ${version} runtime`);
+    try {
+      await exec(uv, [...install, '--no-registry', request], options);
+    } catch (error) {
+      signal?.throwIfAborted();
+      if (
+        !(error instanceof Error) ||
+        !('stderr' in error) ||
+        !/Missing expected target directory for Python minor version link|Failed to create Python minor version link directory/u.test(
+          String(error.stderr),
+        )
+      ) {
+        throw error;
+      }
+      const python = await findWindowsPython(directory, version, options);
+      if (!python) throw error;
+      logger.info('Using private Python directly after uv could not create its minor-version link');
+      return { python, uv, env };
+    }
+    const python = await findWindowsPython(directory, version, options);
+    if (!python) throw new Error(`uv did not install a usable private CPython ${version} runtime`);
+    return { python, uv, env };
+  }
   const find = [
     'python',
     'find',
@@ -144,8 +212,7 @@ export async function preparePrivatePython(
   } catch {
     signal?.throwIfAborted();
     logger.info(`Downloading a private Python ${version} runtime`);
-    const registry = process.platform === 'win32' ? ['--no-registry'] : [];
-    await exec(uv, ['python', 'install', '--no-config', '--no-bin', ...registry, request], options);
+    await exec(uv, [...install, request], options);
     python = (await exec(uv, find, options)).stdout.trim();
   }
   if (!path.isAbsolute(python))

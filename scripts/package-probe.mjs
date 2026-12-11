@@ -1,7 +1,18 @@
 #!/usr/bin/env node
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { copyFile, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import {
+  access,
+  copyFile,
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  rm,
+  rmdir,
+  symlink,
+  writeFile,
+} from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -249,6 +260,18 @@ try {
     ? dbValue('SELECT id FROM embedding_index_generations WHERE is_current = 1')
     : undefined;
   const environments = models ? await readdir(path.join(runtime, 'environments')) : [];
+  if (models && process.platform === 'win32') {
+    const installDir = path.join(runtime, 'tools', 'python');
+    const minorLink = (await readdir(installDir, { withFileTypes: true })).find(
+      (entry) => entry.isSymbolicLink() && /^cpython-\d+\.\d+-windows-/u.test(entry.name),
+    );
+    if (minorLink) await rmdir(path.join(installDir, minorLink.name));
+    const version = (await readFile('python/.python-version', 'utf8')).trim();
+    const arch = process.arch === 'x64' ? 'x86_64' : 'aarch64';
+    const junction = path.join(installDir, `cpython-${version}-windows-${arch}-none`);
+    await symlink(path.join(installDir, 'missing-patch-directory'), junction, 'junction');
+    await assert.rejects(access(path.join(junction, 'python.exe')), { code: 'ENOENT' });
+  }
   distribution.promote(upgrade.pack.version);
   await connect(distribution, { HF_HUB_OFFLINE: '1' });
   assert.equal(client.getServerVersion()?.version, upgrade.pack.version);

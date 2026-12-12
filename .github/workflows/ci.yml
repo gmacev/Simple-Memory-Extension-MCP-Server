@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -49,4 +50,5 @@ jobs:
       - run: npm ci
       - run: python -B python/tests/test_bootstrap.py
       - run: npm run verify
-      - run: npm run probe:package
+      # Manual runs exercise real model setup and inference on every platform.
+      - run: npm run probe:package -- ${{ github.event_name != 'workflow_dispatch' && matrix.os != 'ubuntu-latest' && '--models-disabled' || '' }}

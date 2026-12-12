@@ -68,11 +68,6 @@ async function stageUpgrade(original) {
   manifest.version = inc(manifest.version, 'patch');
   assert.ok(manifest.version, 'package version must be valid semver');
   await writeFile(manifestPath, JSON.stringify(manifest));
-  await changePackedFile(
-    path.join(fixture, 'dist', 'version.js'),
-    original.version,
-    manifest.version,
-  );
   const worker = path.join(fixture, 'python', 'src', 'simple_memory_models', '__init__.py');
   await writeFile(
     worker,

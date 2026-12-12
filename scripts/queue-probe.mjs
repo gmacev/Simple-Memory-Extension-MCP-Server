@@ -4,7 +4,9 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { loadConfig } from '../dist/config.js';
+import { Indexer } from '../dist/indexing/indexer.js';
 import { Logger } from '../dist/logger.js';
+import { InferenceQueueTimeoutError } from '../dist/models/inference-errors.js';
 import { MemoryStore } from '../dist/storage/memory-store.js';
 
 const dataDir = mkdtempSync(path.join(tmpdir(), 'simple-memory-queue-'));
@@ -115,9 +117,73 @@ function run() {
   }
 }
 
+async function probeRetries() {
+  const config = {
+    ...loadConfig(),
+    databasePath: path.join(dataDir, 'retry.db'),
+    modelsEnabled: true,
+  };
+  const logger = new Logger('error');
+  let store = new MemoryStore(config, logger);
+  const db = new DatabaseSync(config.databasePath);
+  const age = db.prepare(
+    "UPDATE index_jobs SET updated_at = datetime('now', ?) WHERE revision_id = ?",
+  );
+  try {
+    const { currentRevisionId: id } = store.createMemory({ content: 'Keep this searchable.' });
+    const models = {
+      countTokens: async (texts) => texts.map(() => 4),
+      embedDocuments: async () => {
+        throw new InferenceQueueTimeoutError();
+      },
+    };
+    const indexer = new Indexer(config, store, models, logger);
+    const lexical = await indexer.indexRevision(id);
+    assert(lexical.indexStatus === 'lexical-only', 'timeout must preserve lexical fallback');
+    assert(
+      !store.hasPendingOrdinaryIndexJobs() && !store.claimNextPendingRevision(),
+      'no immediate retry',
+    );
+    age.run('-45 seconds', id);
+    assert(store.hasPendingOrdinaryIndexJobs(), 'first retry must become available');
+    await indexer.indexPending();
+    age.run('-45 seconds', id);
+    assert(!store.claimNextPendingRevision(), 'second retry needs longer backoff');
+    age.run('-3 minutes', id);
+    await indexer.indexPending();
+    age.run('-1 day', id);
+    const old = store.createMemory({ content: 'Older release timeout' });
+    const permanent = store.createMemory({ content: 'Permanent failure' });
+    for (const [memory, error] of [
+      [old, 'InferenceQueueTimeoutError: queue timeout'],
+      [permanent, 'Error: invalid dimension'],
+    ]) {
+      db.prepare("UPDATE memories SET index_status = 'lexical-only' WHERE id = ?").run(memory.id);
+      db.prepare(
+        "UPDATE index_jobs SET status = 'complete', attempts = 1, error = ? WHERE revision_id = ?",
+      ).run(error, memory.currentRevisionId);
+      age.run('-1 day', memory.currentRevisionId);
+    }
+    store.close();
+    store = new MemoryStore(config, logger);
+    assert(
+      store.claimNextPendingRevision()?.revisionId === old.currentRevisionId,
+      'recover the legacy timeout on open',
+    );
+    assert(
+      !store.claimNextPendingRevision(),
+      'exhausted and permanent failures must stay terminal',
+    );
+  } finally {
+    db.close();
+    store.close();
+  }
+}
+
 let outcome;
 try {
   outcome = run();
+  await probeRetries();
 } finally {
   rmSync(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 250 });
 }

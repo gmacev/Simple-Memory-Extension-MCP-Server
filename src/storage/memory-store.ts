@@ -51,6 +51,14 @@ import { compileSchema } from '../validation.js';
 import { applyMigrations, type MigrationStatus } from './migrations/index.js';
 import { loadVectorExtension, openDatabase, transaction } from './sqlite.js';
 
+// Keep lexical results available while the ordinary queue retries transient inference failures.
+const RETRYABLE_INDEX_JOB = `embedding_generation_id IS NULL AND attempts < 3 AND (
+  error GLOB 'InferenceQueueTimeoutError:*' OR error GLOB 'InferenceExecutionTimeoutError:*'
+  OR error GLOB 'InferenceCapacityError:*'
+)`;
+const INDEX_JOB_DUE = `status = 'pending' AND (error IS NULL OR (? AND
+  julianday(updated_at) + (CASE WHEN attempts <= 1 THEN 30 ELSE 120 END) / 86400.0 <= julianday('now')))`;
+
 type Row = Record<string, unknown>;
 
 export interface RankedSegment {
@@ -394,6 +402,11 @@ export class MemoryStore {
       vectorAvailable = true;
     }
     this.vectorAvailable = vectorAvailable;
+    // Older releases completed timed-out jobs. Only revive the latest ordinary
+    // job of each current lexical revision, never an old or superseded attempt.
+    if (this.canRetryEmbeddings && this.acceptsEmbeddingProfile()) {
+      this.retryLexicalIndexJobs();
+    }
     this.database.exec('PRAGMA optimize = 0x10002');
   }
 
@@ -1832,6 +1845,18 @@ export class MemoryStore {
     return this.getMemory(memoryId);
   }
 
+  private retryLexicalIndexJobs(revisionId?: string): void {
+    this.prepare(
+      `UPDATE index_jobs SET status = 'pending'
+       WHERE id IN (
+         SELECT (SELECT id FROM index_jobs WHERE revision_id = m.current_revision_id
+                 AND embedding_generation_id IS NULL ORDER BY created_at DESC, rowid DESC LIMIT 1)
+         FROM memories m WHERE m.index_status = 'lexical-only' AND m.state != 'deleted'
+         ${revisionId ? 'AND m.current_revision_id = ?' : ''}
+       ) AND status = 'complete' AND ${RETRYABLE_INDEX_JOB}`,
+    ).run(...(revisionId ? [revisionId] : []));
+  }
+
   public markIndexStatus(
     revisionId: string,
     status: IndexStatus,
@@ -1868,6 +1893,9 @@ export class MemoryStore {
              WHERE revision_id = ? AND status IN ('pending', 'running')`,
           )
           .run(jobStatus, error ?? null, timestamp, revisionId);
+      }
+      if (status === 'lexical-only' && error && jobStatus === 'complete') {
+        this.retryLexicalIndexJobs(revisionId);
       }
     });
   }
@@ -2197,10 +2225,15 @@ export class MemoryStore {
     ).run(now(), revisionId);
   }
 
+  private get canRetryEmbeddings(): boolean {
+    return this.config.modelsEnabled && this.vectorAvailable;
+  }
+
   public hasPendingOrdinaryIndexJobs(): boolean {
     return Boolean(
       this.getRow(
-        "SELECT 1 FROM index_jobs WHERE status = 'pending' AND embedding_generation_id IS NULL LIMIT 1",
+        `SELECT 1 FROM index_jobs WHERE ${INDEX_JOB_DUE} AND embedding_generation_id IS NULL LIMIT 1`,
+        Number(this.canRetryEmbeddings),
       ),
     );
   }
@@ -2245,8 +2278,9 @@ export class MemoryStore {
       if (options.embeddingGenerationId) parameters.push(options.embeddingGenerationId);
       const job = this.getRow(
         `SELECT id, revision_id, embedding_generation_id FROM index_jobs
-         WHERE status = 'pending'${createdBefore ? ' AND created_at <= ?' : ''}${generationFilter}
+         WHERE ${INDEX_JOB_DUE}${createdBefore ? ' AND created_at <= ?' : ''}${generationFilter}
          ORDER BY created_at, id LIMIT 1`,
+        Number(this.canRetryEmbeddings),
         ...parameters,
       );
       if (!job) return null;

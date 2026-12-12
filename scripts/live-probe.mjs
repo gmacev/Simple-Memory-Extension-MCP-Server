@@ -2,10 +2,10 @@
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/client';
 import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
-import Database from 'better-sqlite3';
 import * as sqliteVec from 'sqlite-vec';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -18,7 +18,7 @@ function assert(condition, message) {
 }
 
 function deletionRowCounts(memoryId, revisionIds, segmentIds) {
-  const database = new Database(path.join(dataDir, 'memory.db'));
+  const database = new DatabaseSync(path.join(dataDir, 'memory.db'), { allowExtension: true });
   try {
     sqliteVec.load(database);
     const revisionPlaceholders = revisionIds.map(() => '?').join(', ');
@@ -74,7 +74,7 @@ function deletionRowCounts(memoryId, revisionIds, segmentIds) {
 }
 
 function seedDeletionProbeVector(segmentId) {
-  const database = new Database(path.join(dataDir, 'memory.db'));
+  const database = new DatabaseSync(path.join(dataDir, 'memory.db'), { allowExtension: true });
   try {
     sqliteVec.load(database);
     const existing = Number(
@@ -1124,7 +1124,7 @@ async function run() {
     signal: 'stale',
     actorType: 'system',
   });
-  const inspectionDatabase = new Database(path.join(dataDir, 'memory.db'), { readonly: true });
+  const inspectionDatabase = new DatabaseSync(path.join(dataDir, 'memory.db'), { readOnly: true });
   const disposableSegmentIds = inspectionDatabase
     .prepare('SELECT id FROM memory_segments WHERE memory_id = ? ORDER BY id')
     .all(disposable.id)

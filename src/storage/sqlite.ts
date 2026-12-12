@@ -1,11 +1,9 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
-import { createRequire } from 'node:module';
 import path from 'node:path';
-import Database from 'better-sqlite3';
+import { DatabaseSync } from 'node:sqlite';
 import * as sqliteVec from 'sqlite-vec';
 
-let nativeBinding: string | undefined;
 let vectorExtension: string | undefined;
 
 function stageBinary(source: string, directory: string): string {
@@ -33,15 +31,6 @@ export function prepareSqliteBinaries(dataDir: string): void {
   // Windows locks loaded DLLs. Load from the data directory so npm can replace
   // the cached package while another MCP client is still running.
   const directory = path.join(dataDir, 'native');
-  const require = createRequire(import.meta.url);
-  const dependency = path.dirname(require.resolve('better-sqlite3/package.json'));
-  const source = path.join(dependency, 'build', 'Release', 'better_sqlite3.node');
-  if (!existsSync(source)) {
-    throw new Error(
-      'The better-sqlite3 native binary is missing. Launch Simple Memory with the npm arguments in its installation guide.',
-    );
-  }
-  nativeBinding = stageBinary(source, directory);
   // Preserve the application’s existing lexical-only behavior where
   // sqlite-vec does not publish an artifact for the platform.
   let sourceExtension: string;
@@ -53,11 +42,36 @@ export function prepareSqliteBinaries(dataDir: string): void {
   vectorExtension = stageBinary(sourceExtension, directory);
 }
 
-export function openDatabase(filename: string, options: Database.Options = {}): Database.Database {
-  return new Database(filename, { ...options, ...(nativeBinding ? { nativeBinding } : {}) });
+export function openDatabase(filename: string, options: { readOnly?: boolean } = {}): DatabaseSync {
+  const db = new DatabaseSync(filename, { ...options, allowExtension: true });
+  db.exec('PRAGMA busy_timeout = 5000');
+  return db;
 }
 
-export function loadVectorExtension(database: Database.Database): void {
-  if (vectorExtension) database.loadExtension(vectorExtension);
-  else sqliteVec.load(database);
+export function loadVectorExtension(database: DatabaseSync): void {
+  try {
+    database.loadExtension(vectorExtension ?? sqliteVec.getLoadablePath());
+  } finally {
+    database.enableLoadExtension(false);
+  }
+}
+
+// Nested writes (e.g. creating vector tables during a rebuild) share the outer commit.
+export function transaction<T>(
+  database: DatabaseSync,
+  run: () => T,
+  mode: 'IMMEDIATE' | 'DEFERRED' = 'IMMEDIATE',
+): T {
+  const nested = database.isTransaction;
+  database.exec(nested ? 'SAVEPOINT nested_write' : `BEGIN ${mode}`);
+  try {
+    const result = run();
+    database.exec(nested ? 'RELEASE nested_write' : 'COMMIT');
+    return result;
+  } catch (error) {
+    if (database.isTransaction) {
+      database.exec(nested ? 'ROLLBACK TO nested_write; RELEASE nested_write' : 'ROLLBACK');
+    }
+    throw error;
+  }
 }

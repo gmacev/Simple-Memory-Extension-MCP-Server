@@ -1,37 +1,42 @@
-import { spawn } from 'node:child_process';
-import { createHash, randomUUID } from 'node:crypto';
-import { access, copyFile, cp, mkdir, mkdtemp, rename, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { createHash } from 'node:crypto';
+import { access, mkdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import * as z from 'zod/v4';
-import type { AppConfig } from '../config.js';
+import timers from 'node:timers/promises';
+import type { MemoryService } from '../application/memory-service.js';
+import { type AppConfig, DEFAULT_RERANKER_MODEL, DEFAULT_RERANKER_REVISION } from '../config.js';
 import type { Logger } from '../logger.js';
-import { preparePrivatePython } from './python-installer.js';
+import { withEmbeddingUpgrade } from '../operations/database-runtime.js';
+import { SIMPLE_MEMORY_VERSION } from '../version.js';
+import { provisionWorker, type WorkerPaths } from './worker-bootstrap.js';
 
-const workerPaths = z.object({
-  pythonExecutablePath: z.string(),
-  pythonProjectPath: z.string(),
-});
-type WorkerPaths = z.infer<typeof workerPaths>;
+export interface ModelReadiness {
+  readonly status: 'preparing' | 'ready' | 'failed';
+  requireReady(): void;
+}
 
-export class ManagedModelRuntime {
+type StartupService = Pick<
+  MemoryService,
+  'warmModels' | 'upgradeEmbeddingIndex' | 'hasPendingIndexWork' | 'reindexPending'
+>;
+
+export class ManagedModelRuntime implements ModelReadiness {
   private paths: WorkerPaths | undefined;
-  private pending: Promise<void> | undefined;
-  private failure: string | undefined;
-  private warmed = false;
+  private preparing: Promise<WorkerPaths> | undefined;
+  private state: ModelReadiness['status'] = 'preparing';
 
   public constructor(
     private readonly config: AppConfig,
     private readonly logger: Logger,
+    private readonly provision = provisionWorker,
   ) {}
 
-  public get status(): 'preparing' | 'ready' | 'failed' {
-    return this.failure ? 'failed' : this.warmed ? 'ready' : 'preparing';
+  public get status(): ModelReadiness['status'] {
+    return this.state;
   }
 
   public get worker(): WorkerPaths {
     if (!this.paths) {
-      throw new Error(this.failure ?? 'Simple Memory is preparing the local model runtime');
+      throw new Error('Simple Memory is preparing the local model runtime');
     }
     return this.paths;
   }
@@ -39,105 +44,21 @@ export class ManagedModelRuntime {
   public requireReady(): void {
     if (this.status === 'ready') return;
     throw new Error(
-      this.failure
+      this.state === 'failed'
         ? 'Local model preparation failed; see the server logs for details'
         : 'Simple Memory is preparing the local models',
     );
   }
 
-  public prepare(signal?: AbortSignal): Promise<void> {
-    if (this.paths) return Promise.resolve();
-    this.pending ??= this.provision(signal).catch((error: unknown) => {
-      this.failure = error instanceof Error ? error.message : String(error);
-      this.pending = undefined;
-      throw error;
+  public async prepare(signal?: AbortSignal): Promise<void> {
+    if (this.paths) return;
+    this.preparing ??= this.provision(this.config, this.logger, signal).finally(() => {
+      this.preparing = undefined;
     });
-    return this.pending;
+    this.paths = await this.preparing;
   }
 
-  private async provision(signal?: AbortSignal): Promise<void> {
-    const root = path.join(this.config.dataDir, 'model-runtime');
-    const project = this.config.pythonProjectPath;
-    await mkdir(root, { recursive: true });
-    const snapshot = await mkdtemp(path.join(tmpdir(), 'simple-memory-python-'));
-    try {
-      await Promise.all([
-        ...[
-          '.python-version',
-          'bootstrap_runtime.py',
-          'optimize_imports.py',
-          'pyproject.toml',
-          'uv.lock',
-          'uv-wheels.json',
-        ].map((file) => copyFile(path.join(project, file), path.join(snapshot, file))),
-        cp(path.join(project, 'src'), path.join(snapshot, 'src'), {
-          recursive: true,
-          filter: (source) => !['__pycache__', '.pytest_cache'].includes(path.basename(source)),
-        }),
-      ]);
-      const { python, uv, env } = await preparePrivatePython(root, snapshot, this.logger, signal);
-      signal?.throwIfAborted();
-      this.paths = await this.bootstrap(
-        python,
-        snapshot,
-        root,
-        { ...env, SIMPLE_MEMORY_UV: uv },
-        signal,
-      );
-      this.failure = undefined;
-    } finally {
-      await rm(snapshot, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
-    }
-  }
-
-  private async bootstrap(
-    executable: string,
-    project: string,
-    root: string,
-    env: NodeJS.ProcessEnv,
-    signal?: AbortSignal,
-  ): Promise<WorkerPaths> {
-    const result = await new Promise<string>((resolve, reject) => {
-      const child = spawn(
-        executable,
-        [
-          '-I',
-          '-u',
-          path.join(project, 'bootstrap_runtime.py'),
-          root,
-          String(process.pid),
-          '--watch-parent',
-        ],
-        {
-          stdio: ['pipe', 'pipe', 'pipe'],
-          windowsHide: true,
-          env,
-        },
-      );
-      const cancel = () => child.stdin.end();
-      child.stdin.on('error', () => undefined);
-      signal?.addEventListener('abort', cancel, { once: true });
-      let output = '';
-      let errorTail = '';
-      child.stdout.setEncoding('utf8').on('data', (text: string) => {
-        output += text;
-      });
-      child.stderr.setEncoding('utf8').on('data', (text: string) => {
-        errorTail = (errorTail + text).slice(-2_000);
-        process.stderr.write(text);
-      });
-      child.once('error', reject);
-      child.once('close', (code) => {
-        signal?.removeEventListener('abort', cancel);
-        if (signal?.aborted) reject(signal.reason);
-        else if (code === 0) resolve(output);
-        else reject(new Error(`Python runtime setup failed: ${errorTail.trim()}`));
-      });
-    });
-    return workerPaths.parse(JSON.parse(result));
-  }
-
-  public async warmOnChange(
+  private async warmOnChange(
     warm: (progress: (message: string) => void) => Promise<unknown>,
   ): Promise<void> {
     const { pythonExecutablePath, pythonProjectPath } = this.worker;
@@ -151,6 +72,8 @@ export class ManagedModelRuntime {
           this.config.embeddingRevision,
           this.config.embeddingDimension,
           this.config.queryInstruction,
+          DEFAULT_RERANKER_MODEL,
+          DEFAULT_RERANKER_REVISION,
           process.env.HF_HOME,
           process.env.HF_HUB_CACHE,
           process.env.HUGGINGFACE_HUB_CACHE,
@@ -164,30 +87,56 @@ export class ManagedModelRuntime {
       await access(marker);
     } catch (error) {
       if (!(error instanceof Error && 'code' in error && error.code === 'ENOENT')) throw error;
-      try {
-        await warm((message) => this.logger.info(message));
-      } catch (cause) {
-        this.failure = cause instanceof Error ? cause.message : String(cause);
-        throw cause;
-      }
+      await warm((message) => this.logger.info(message));
       await mkdir(directory, { recursive: true });
-      const temporary = `${marker}-${randomUUID()}.tmp`;
-      try {
-        await writeFile(temporary, '', { flag: 'wx' });
-        await rename(temporary, marker);
-      } finally {
-        await rm(temporary, { force: true });
-      }
+      // The marker is empty. Creating it after a successful warm-up is atomic.
+      await writeFile(marker, '');
     }
   }
 
-  public markReady(): void {
-    this.warmed = true;
-    this.failure = undefined;
+  public async run(service: StartupService, signal: AbortSignal): Promise<void> {
+    try {
+      await this.initialize(service, signal);
+      this.state = 'ready';
+      while (!signal.aborted) {
+        try {
+          if (service.hasPendingIndexWork()) await service.reindexPending(undefined, signal);
+        } catch (error) {
+          if (signal.aborted) return;
+          this.logger.warn('Pending indexing will retry', { error: String(error) });
+        }
+        await timers.setTimeout(5_000, undefined, { signal, ref: false });
+      }
+    } catch (error) {
+      if (signal.aborted) return;
+      this.state = 'failed';
+      this.logger.warn('Local model preparation failed', { error: String(error) });
+    }
   }
 
-  public markFailed(error: unknown): void {
-    this.failure = error instanceof Error ? error.message : String(error);
+  private async initialize(service: StartupService, signal: AbortSignal): Promise<void> {
+    for (let attempt = 1; ; attempt++) {
+      try {
+        signal.throwIfAborted();
+        await this.prepare(signal);
+        await this.warmOnChange((progress) => service.warmModels(progress));
+        await withEmbeddingUpgrade(
+          this.config.databasePath,
+          SIMPLE_MEMORY_VERSION,
+          async () => {
+            signal.throwIfAborted();
+            await service.upgradeEmbeddingIndex((message) => this.logger.info(message), signal);
+          },
+          signal,
+        );
+        signal.throwIfAborted();
+        return;
+      } catch (error) {
+        if (signal.aborted || attempt >= 3) throw error;
+        this.logger.warn('Local model preparation will retry', { error: String(error), attempt });
+        await timers.setTimeout(30_000 * attempt, undefined, { signal });
+      }
+    }
   }
 }
 

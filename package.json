@@ -1,6 +1,6 @@
 {
   "name": "simple-memory-extension-mcp-server",
-  "version": "3.15.1",
+  "version": "3.16.0",
   "description": "A local-first, generic persistent memory layer for MCP agents",
   "repository": {
     "type": "git",
@@ -25,6 +25,7 @@
     "dist",
     "python/.python-version",
     "python/bootstrap_runtime.py",
+    "python/environment-v1.gz",
     "python/optimize_imports.py",
     "python/pyproject.toml",
     "python/src",
@@ -77,7 +78,7 @@
   },
   "license": "MIT",
   "engines": {
-    "node": ">=22.0.0",
+    "node": "^22.16.0 || >=24.0.0",
     "npm": ">=10.0.0"
   },
   "dependencies": {
@@ -85,7 +86,6 @@
     "@modelcontextprotocol/express": "2.0.2",
     "@modelcontextprotocol/node": "2.1.2",
     "@modelcontextprotocol/server": "2.5.0",
-    "better-sqlite3": "12.11.1",
     "express": "5.2.1",
     "fflate": "0.8.4",
     "jose": "6.2.3",
@@ -96,7 +96,6 @@
   },
   "devDependencies": {
     "@biomejs/biome": "2.5.4",
-    "@types/better-sqlite3": "7.6.13",
     "@types/express": "5.0.6",
     "@types/node": "22.20.1",
     "@types/semver": "7.8.0",
@@ -104,7 +103,6 @@
     "typescript": "7.0.2"
   },
   "allowScripts": {
-    "better-sqlite3@12.11.1": true,
     "esbuild@0.28.1": true
   }
 }

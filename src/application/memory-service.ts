@@ -16,7 +16,7 @@ import type {
 } from '../domain/types.js';
 import type { Indexer } from '../indexing/indexer.js';
 import type { Logger } from '../logger.js';
-import type { ManagedModelRuntime } from '../models/managed-runtime.js';
+import type { ModelReadiness } from '../models/managed-runtime.js';
 import type { ModelClient } from '../models/model-client.js';
 import type { SearchEngine } from '../retrieval/search-engine.js';
 import {
@@ -91,7 +91,7 @@ export class MemoryService {
     private readonly searchEngine: SearchEngine,
     private readonly models: ModelClient,
     private readonly logger: Logger,
-    private readonly modelRuntime: ManagedModelRuntime | null = null,
+    private readonly modelRuntime: ModelReadiness | null = null,
   ) {}
 
   public createSpace(input: {

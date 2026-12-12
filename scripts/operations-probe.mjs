@@ -3,8 +3,8 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
-import Database from 'better-sqlite3';
 import { createMemoryService } from '../dist/application/create-service.js';
 import { loadConfig } from '../dist/config.js';
 import { backupDatabase, restoreDatabase } from '../dist/operations/database-operations.js';
@@ -156,7 +156,7 @@ async function run() {
     'restore must preserve a safety backup of the replaced database',
   );
 
-  const legacyDatabase = new Database(config.databasePath);
+  const legacyDatabase = new DatabaseSync(config.databasePath);
   try {
     legacyDatabase
       .prepare(

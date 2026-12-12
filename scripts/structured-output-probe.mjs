@@ -3,10 +3,10 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/client';
 import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
-import Database from 'better-sqlite3';
 import * as z from 'zod/v4';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -343,7 +343,7 @@ try {
   assert.deepEqual((await findPhrase('jvd73156')).results, []);
   assert.equal((await findPhrase('jvd73156', ['archived'])).results[0]?.id, phraseFixture.id);
   await call('memory_delete', { memoryId: phraseFixture.id });
-  const phraseDatabase = new Database(path.join(dataRoot, 'memory.db'), { readonly: true });
+  const phraseDatabase = new DatabaseSync(path.join(dataRoot, 'memory.db'), { readOnly: true });
   try {
     assert.equal(
       phraseDatabase

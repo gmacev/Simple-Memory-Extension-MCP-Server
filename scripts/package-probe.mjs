@@ -16,10 +16,10 @@ import {
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as delay } from 'node:timers/promises';
 import { Client } from '@modelcontextprotocol/client';
 import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
-import Database from 'better-sqlite3';
 import { inc } from 'semver';
 import * as sqliteVec from 'sqlite-vec';
 
@@ -34,6 +34,7 @@ const runtime = path.join(data, 'model-runtime');
 const deadlineMs = 20 * 60_000;
 let client;
 let previousClient;
+let concurrentClient;
 let registry;
 
 function packPackage(cwd = process.cwd(), extraArguments = []) {
@@ -154,12 +155,18 @@ async function connect(distribution, extraEnv = {}) {
   }
   const transport = new StdioClientTransport({
     command: process.execPath,
-    args: [npxCli, '--yes', '--prefer-online', '--allow-scripts=better-sqlite3', distribution.spec],
+    args: [npxCli, '--yes', '--prefer-online', distribution.spec],
     cwd: temp,
     env,
   });
-  client = new Client({ name: 'simple-memory-package-probe', version: '1.0.0' });
-  await client.connect(transport, { timeout: 180_000 });
+  const connected = new Client({ name: 'simple-memory-package-probe', version: '1.0.0' });
+  try {
+    await connected.connect(transport, { timeout: 180_000 });
+    return connected;
+  } catch (error) {
+    await connected.close();
+    throw error;
+  }
 }
 
 async function call(name, arguments_ = {}, target = client) {
@@ -170,10 +177,10 @@ async function call(name, arguments_ = {}, target = client) {
   return result.structuredContent;
 }
 
-async function waitForIndexed(minimumIndexed = 1) {
+async function waitForIndexed(minimumIndexed = 1, target = client) {
   const expires = Date.now() + deadlineMs;
   while (Date.now() < expires) {
-    const status = await call('memory_status');
+    const status = await call('memory_status', {}, target);
     assert.notEqual(status.modelRuntime, 'failed', 'automatic model setup failed');
     if (
       status.modelRuntime === 'ready' &&
@@ -188,13 +195,11 @@ async function waitForIndexed(minimumIndexed = 1) {
 }
 
 function dbValue(sql, ...bindings) {
-  const db = new Database(database, { readonly: true });
+  const db = new DatabaseSync(database, { readOnly: true, allowExtension: true });
   try {
     sqliteVec.load(db);
-    return db
-      .prepare(sql)
-      .pluck()
-      .get(...bindings);
+    const row = db.prepare(sql).get(...bindings);
+    return row === undefined ? undefined : Object.values(row)[0];
   } finally {
     db.close();
   }
@@ -220,11 +225,26 @@ try {
   const tarball = path.join(temp, pack.filename);
   const upgrade = await stageUpgrade(pack);
   const distribution = await startRegistry(pack, upgrade);
-  await connect(distribution);
-  assert.equal(client.getServerVersion()?.version, pack.version);
-  const initial = await call('memory_status');
-  assert.equal(initial.vectorAvailable, true);
-  if (models) assert.equal(initial.modelRuntime, 'preparing', 'first handshake waits for setup');
+  // Start both against the same empty database and npm cache. Track opened
+  // clients even when one connection fails so finally can close both.
+  const clients = [];
+  async function startClient() {
+    const connected = await connect(distribution);
+    clients.push(connected);
+    const first = clients.length === 1;
+    const status = await call('memory_status', {}, connected);
+    assert.equal(connected.getServerVersion()?.version, pack.version);
+    assert.equal(status.vectorAvailable, true);
+    if (models && first)
+      assert.equal(status.modelRuntime, 'preparing', 'first handshake waits for setup');
+    return status;
+  }
+  const starts = await Promise.allSettled([startClient(), startClient()]);
+  [client, concurrentClient] = clients;
+  for (const result of starts) {
+    if (result.status === 'rejected') throw result.reason;
+  }
+  const initial = starts[0].value;
   const memory = {
     title: 'Archived lighthouse equipment',
     content: 'The lighthouse keeper stores the emergency radio in a blue locker.',
@@ -235,7 +255,7 @@ try {
   const lexical = await call('memory_search', { query: 'lighthouse', mode: 'lexical' });
   assert.equal(lexical.results[0]?.id, id);
   if (models) {
-    await waitForIndexed();
+    await Promise.all([waitForIndexed(), waitForIndexed(1, concurrentClient)]);
     const privatePython = await readdir(path.join(runtime, 'tools', 'python'));
     const pythonVersion = (await readFile('python/.python-version', 'utf8')).trim();
     const interpreterPrefix = `cpython-${pythonVersion}`;
@@ -253,6 +273,9 @@ try {
     assert.equal(semantic.results[0]?.id, id);
     assert.ok(!semantic.degraded, semantic.degradationReason);
   }
+  // Release the extra process before npx installs the upgrade, particularly on Windows.
+  await concurrentClient.close();
+  concurrentClient = undefined;
   previousClient = client;
   client = undefined;
 
@@ -273,7 +296,7 @@ try {
     await assert.rejects(access(path.join(junction, 'python.exe')), { code: 'ENOENT' });
   }
   distribution.promote(upgrade.pack.version);
-  await connect(distribution, { HF_HUB_OFFLINE: '1' });
+  client = await connect(distribution, { HF_HUB_OFFLINE: '1' });
   assert.equal(client.getServerVersion()?.version, upgrade.pack.version);
   const upgraded = await call('memory_status');
   assert.equal(upgraded.schemaVersion, initial.schemaVersion + 1);
@@ -332,6 +355,7 @@ try {
   );
 } finally {
   await client?.close();
+  await concurrentClient?.close();
   await previousClient?.close();
   if (registry) await new Promise((resolve) => registry.close(resolve));
   await rm(temp, { recursive: true, force: true, maxRetries: 20, retryDelay: 200 });

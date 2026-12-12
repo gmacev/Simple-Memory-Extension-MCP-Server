@@ -9,6 +9,8 @@ if (!npmCli) throw new Error('npm run verify must be launched through npm');
 const checks = [
   [process.execPath, [npmCli, 'run', 'build']],
   [process.execPath, [npmCli, 'run', 'lint']],
+  [process.execPath, ['scripts/managed-runtime-probe.mjs']],
+  [process.execPath, ['scripts/sqlite-probe.mjs']],
   [process.execPath, ['scripts/protocol-probe.mjs']],
   [process.execPath, ['scripts/structured-output-probe.mjs']],
   [process.execPath, ['scripts/cross-space-links-probe.mjs']],

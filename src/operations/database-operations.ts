@@ -1,6 +1,7 @@
+import { randomUUID } from 'node:crypto';
 import { access, copyFile, mkdir, readdir, rename, rm, stat } from 'node:fs/promises';
 import path from 'node:path';
-import type Database from 'better-sqlite3';
+import type { DatabaseSync } from 'node:sqlite';
 import type { AppConfig } from '../config.js';
 import { Logger } from '../logger.js';
 import { applyMigrations } from '../storage/migrations/index.js';
@@ -33,11 +34,8 @@ function defaultBackupPath(databasePath: string): string {
   return `${databasePath}.backup-${timestamp()}`;
 }
 
-function inspectOpenDatabase(database: Database.Database): number {
-  loadVectorExtension(database);
-  database.pragma('foreign_keys = ON');
-  database.pragma('busy_timeout = 5000');
-  const quickCheck = database.pragma('quick_check', { simple: true });
+function inspectOpenDatabase(database: DatabaseSync): number {
+  const quickCheck = database.prepare('PRAGMA quick_check').get()?.quick_check;
   if (quickCheck !== 'ok') throw new Error(`SQLite integrity check failed: ${String(quickCheck)}`);
   const table = database
     .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'")
@@ -68,9 +66,10 @@ export async function backupDatabase(
       if (error instanceof Error && 'code' in error && error.code === 'ENOENT') return;
       throw error;
     });
-  const database = openDatabase(source, { readonly: true, fileMustExist: true });
+  const database = openDatabase(source, { readOnly: true });
   let schemaVersion: number;
   try {
+    loadVectorExtension(database);
     schemaVersion = inspectOpenDatabase(database);
     database.exec(`VACUUM INTO ${sqlString(target)}`);
   } catch (error) {
@@ -130,30 +129,14 @@ export async function restoreDatabase(
   if (source === target) throw new Error('Restore source must differ from the active database');
   const restoreLease = await acquireDatabaseRestoreLease(target);
   try {
-    await stat(source);
-    await mkdir(path.dirname(target), { recursive: true });
-
-    const sourceDatabase = openDatabase(source, { readonly: true, fileMustExist: true });
+    const staged = `${target}.restore-staged-${randomUUID()}`;
+    let schemaVersion: number;
     try {
-      inspectOpenDatabase(sourceDatabase);
-    } catch (error) {
-      throw new Error(`Restore source validation failed: ${String(error)}`, { cause: error });
-    } finally {
-      sourceDatabase.close();
-    }
-
-    const staged = `${target}.restore-staged-${timestamp()}`;
-    // VACUUM INTO creates a consistent snapshot and includes committed WAL pages.
-    // A raw copy of the main file alone can omit committed changes still present
-    // in a source database's -wal sidecar.
-    await backupDatabase(source, staged);
-    let schemaVersion = 0;
-    try {
+      // backupDatabase validates the source and includes committed WAL pages.
+      await backupDatabase(source, staged);
       const stagedDatabase = openDatabase(staged);
       try {
         loadVectorExtension(stagedDatabase);
-        stagedDatabase.pragma('foreign_keys = ON');
-        stagedDatabase.pragma('busy_timeout = 5000');
         const migration = applyMigrations(stagedDatabase, staged, new Logger(config.logLevel));
         schemaVersion = migration.toVersion;
         inspectOpenDatabase(stagedDatabase);
@@ -204,8 +187,9 @@ export async function restoreDatabase(
         await removeDatabaseFiles(target);
         if (safetyBackupPath) {
           await copyFile(safetyBackupPath, target);
-          const recovered = openDatabase(target, { readonly: true, fileMustExist: true });
+          const recovered = openDatabase(target, { readOnly: true });
           try {
+            loadVectorExtension(recovered);
             inspectOpenDatabase(recovered);
           } finally {
             recovered.close();

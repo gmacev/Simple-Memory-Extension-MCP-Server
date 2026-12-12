@@ -3,8 +3,6 @@ import { createHash, randomUUID } from 'node:crypto';
 import { access, mkdir, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { promisify } from 'node:util';
-import { unzipSync } from 'fflate';
-import { EnvHttpProxyAgent, fetch } from 'undici';
 import * as z from 'zod/v4';
 import type { Logger } from '../logger.js';
 
@@ -27,6 +25,7 @@ const wheelManifest = z.object({
 type UvWheel = z.infer<typeof wheelManifest>['wheels'][string];
 
 async function downloadWheel(wheel: UvWheel, signal?: AbortSignal): Promise<Uint8Array> {
+  const { EnvHttpProxyAgent, fetch } = await import('undici');
   const timeout = AbortSignal.timeout(120_000);
   const dispatcher = new EnvHttpProxyAgent();
   try {
@@ -88,6 +87,7 @@ async function installUv(
   if (await exists(executable)) return executable;
 
   logger.info(`Downloading uv ${manifest.version}`);
+  const { unzipSync } = await import('fflate');
   const payload = await downloadWheel(wheel, signal);
   const binaries = Object.values(
     unzipSync(payload, {

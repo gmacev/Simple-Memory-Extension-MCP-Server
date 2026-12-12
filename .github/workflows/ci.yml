@@ -20,15 +20,24 @@ jobs:
       matrix:
         include:
           - os: ubuntu-latest
-            node: '24'
+            node: '26'
           - os: ubuntu-24.04-arm
             node: '24'
           - os: windows-latest
             node: '22'
+          - os: macos-15
+            node: '24'
+          - os: macos-15-intel
+            node: '24'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 35
     steps:
       - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '22.16.0'
+      - name: Save minimum Node for cross-version database checks
+        run: node -e "require('node:fs').appendFileSync(process.env.GITHUB_ENV, 'SIMPLE_MEMORY_OTHER_NODE=' + process.execPath + '\n')"
       - uses: actions/setup-node@v6
         with:
           node-version: ${{ matrix.node }}
@@ -38,5 +47,6 @@ jobs:
           python-version: '3.12'
       - run: npm install --global npm@12.2.3
       - run: npm ci
+      - run: python -B python/tests/test_bootstrap.py
       - run: npm run verify
       - run: npm run probe:package

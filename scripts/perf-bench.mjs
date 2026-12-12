@@ -1,19 +1,17 @@
 #!/usr/bin/env node
 import { randomUUID } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
-import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
+import { DatabaseSync } from 'node:sqlite';
 import { loadConfig } from '../dist/config.js';
 import { Indexer } from '../dist/indexing/indexer.js';
 import { Logger } from '../dist/logger.js';
 import { ModelClient } from '../dist/models/model-client.js';
 import { SearchEngine } from '../dist/retrieval/search-engine.js';
 import { MemoryStore } from '../dist/storage/memory-store.js';
-
-const require = createRequire(import.meta.url);
-const Database = require('better-sqlite3');
+import { transaction } from '../dist/storage/sqlite.js';
 
 const SEED_COUNT = Number(process.env.BENCH_SEED_COUNT ?? 300);
 const CREATE_COUNT = Number(process.env.BENCH_CREATE_COUNT ?? 150);
@@ -53,9 +51,9 @@ function stats(values) {
 // Scoped searches against bench-a must filter past all of them before ranking.
 function seedStarvationFiller(databasePath) {
   if (STARVATION_FILLER <= 0) return;
-  const db = new Database(databasePath);
-  db.pragma('journal_mode = WAL');
-  db.pragma('foreign_keys = ON');
+  const db = new DatabaseSync(databasePath);
+  db.exec('PRAGMA journal_mode = WAL');
+  db.exec('PRAGMA foreign_keys = ON');
   try {
     const stamp = new Date().toISOString();
     const insertMemory = db.prepare(
@@ -77,7 +75,7 @@ function seedStarvationFiller(databasePath) {
       `INSERT INTO memory_fts (segment_id, memory_id, revision_id, space_id, title, text, tags)
        VALUES (?, ?, ?, ?, ?, ?, '')`,
     );
-    db.transaction(() => {
+    transaction(db, () => {
       for (let index = 0; index < STARVATION_FILLER; index += 1) {
         const spaceId = index % 2 === 0 ? 'bench-noise-a' : 'bench-noise-b';
         const memoryId = randomUUID();
@@ -90,7 +88,7 @@ function seedStarvationFiller(databasePath) {
         insertSegment.run(segmentId, memoryId, revisionId, spaceId, text, randomUUID());
         insertFts.run(segmentId, memoryId, revisionId, spaceId, title, text);
       }
-    })();
+    });
   } finally {
     db.close();
   }

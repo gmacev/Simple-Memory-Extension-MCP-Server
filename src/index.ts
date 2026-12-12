@@ -1,5 +1,4 @@
 #!/usr/bin/env node
-import { setTimeout as delay } from 'node:timers/promises';
 import { serveStdio } from '@modelcontextprotocol/server/stdio';
 import { AuthorizationService } from './access/authorization.js';
 import { createMemoryService } from './application/create-service.js';
@@ -10,11 +9,8 @@ import { managedModelRuntime } from './models/managed-runtime.js';
 import {
   acquireDatabaseServerLease,
   withDatabaseMaintenance,
-  withEmbeddingUpgrade,
 } from './operations/database-runtime.js';
 import { prepareSqliteBinaries } from './storage/sqlite.js';
-import { startHttpServer } from './transports/http.js';
-import { SIMPLE_MEMORY_VERSION } from './version.js';
 
 async function main(): Promise<void> {
   const config = loadConfig();
@@ -37,57 +33,17 @@ async function main(): Promise<void> {
   let closeTransport = async (): Promise<void> => {};
   let pendingIndexDrain = Promise.resolve();
   const startPendingIndexDrain = (): void => {
-    const prepareAndIndex = async () => {
-      if (!modelRuntime) return service.reindexPending(startupIndexCutoff);
-      await modelRuntime.prepare(startup.signal);
-      await modelRuntime.warmOnChange((progress) => service.warmModels(progress));
-      return withEmbeddingUpgrade(
-        config.databasePath,
-        SIMPLE_MEMORY_VERSION,
-        async () => {
-          startup.signal.throwIfAborted();
-          await service.upgradeEmbeddingIndex((message) => logger.info(message), startup.signal);
-          modelRuntime.markReady();
-        },
-        startup.signal,
-      );
-    };
-    const retryPreparation = async () => {
-      for (let attempt = 1; ; attempt += 1) {
-        try {
-          return await prepareAndIndex();
-        } catch (error) {
-          if (!modelRuntime || startup.signal.aborted || attempt >= 3) throw error;
-          logger.warn('Local model preparation will retry', { error: String(error), attempt });
-          await delay(30_000 * attempt, undefined, { signal: startup.signal });
-        }
-      }
-    };
-    pendingIndexDrain = retryPreparation()
-      .then(async (recovered) => {
-        if (recovered && (recovered.indexed > 0 || recovered.failed > 0)) {
-          logger.info('Finished recovered indexing work', recovered);
-        }
-        while (modelRuntime && !startup.signal.aborted) {
-          try {
-            if (service.hasPendingIndexWork()) {
-              await service.reindexPending(undefined, startup.signal);
-            }
-          } catch (error) {
-            if (startup.signal.aborted) return;
-            logger.warn('Pending indexing will retry', { error: String(error) });
-          }
-          await delay(5_000, undefined, { signal: startup.signal, ref: false });
-        }
-      })
-      .catch((error: unknown) => {
-        if (!startup.signal.aborted) {
-          modelRuntime?.markFailed(error);
-          logger.warn('Local model preparation or indexing remains pending', {
-            error: String(error),
-          });
-        }
-      });
+    pendingIndexDrain = modelRuntime
+      ? modelRuntime.run(service, startup.signal)
+      : service
+          .reindexPending(startupIndexCutoff)
+          .then((recovered) => {
+            if (recovered.indexed || recovered.failed)
+              logger.info('Finished recovered indexing work', recovered);
+          })
+          .catch((error: unknown) =>
+            logger.warn('Indexing remains pending', { error: String(error) }),
+          );
   };
   let closing = false;
   const close = async (): Promise<void> => {
@@ -114,6 +70,7 @@ async function main(): Promise<void> {
     if (config.access.mode === 'fixed') {
       throw new Error('SIMPLE_MEMORY_ACCESS_MODE=fixed is only supported with stdio transport');
     }
+    const { startHttpServer } = await import('./transports/http.js');
     const http = await startHttpServer(config, service, authorization, logger);
     closeTransport = () => http.close();
     startPendingIndexDrain();

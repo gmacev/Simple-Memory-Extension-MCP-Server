@@ -2,7 +2,7 @@
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import Database from 'better-sqlite3';
+import { DatabaseSync } from 'node:sqlite';
 import { loadConfig } from '../dist/config.js';
 import { Logger } from '../dist/logger.js';
 import { MemoryStore } from '../dist/storage/memory-store.js';
@@ -43,7 +43,7 @@ function run() {
     first.close();
     second.close();
 
-    inspection = new Database(config.databasePath);
+    inspection = new DatabaseSync(config.databasePath);
     inspection
       .prepare(
         "UPDATE index_jobs SET updated_at = '2000-01-01T00:00:00.000Z' WHERE status = 'running'",
@@ -77,7 +77,7 @@ function run() {
       'explicitly queued revision should be claimable',
     );
 
-    inspection = new Database(config.databasePath, { readonly: true });
+    inspection = new DatabaseSync(config.databasePath, { readOnly: true });
     const jobs = inspection
       .prepare('SELECT status, attempts FROM index_jobs ORDER BY created_at, id')
       .all();

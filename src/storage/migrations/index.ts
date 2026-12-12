@@ -1,8 +1,9 @@
 import { createHash } from 'node:crypto';
-import type Database from 'better-sqlite3';
+import type { DatabaseSync } from 'node:sqlite';
 import * as z from 'zod/v4';
 import type { Logger } from '../../logger.js';
 import { schemaSql } from '../schema.js';
+import { transaction } from '../sqlite.js';
 import { linkTraversalIndexesSql } from './002-link-traversal-indexes.js';
 import { revisionAwareFeedbackSql } from './003-revision-aware-feedback.js';
 import { logicalIdentityAndMergesSql } from './004-logical-identity-and-merges.js';
@@ -68,7 +69,7 @@ function checksum(sql: string): string {
   return createHash('sha256').update(normalized, 'utf8').digest('hex');
 }
 
-function tableExists(database: Database.Database, name: string): boolean {
+function tableExists(database: DatabaseSync, name: string): boolean {
   return (
     database.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(name) !==
     undefined
@@ -76,7 +77,7 @@ function tableExists(database: Database.Database, name: string): boolean {
 }
 
 function appliedMigrations(
-  database: Database.Database,
+  database: DatabaseSync,
 ): Map<number, z.infer<typeof migrationRowSchema>> {
   if (!tableExists(database, 'schema_migrations')) return new Map();
   const rows = z
@@ -103,7 +104,7 @@ function validateAppliedMigrations(applied: Map<number, z.infer<typeof migration
 }
 
 function createBackup(
-  database: Database.Database,
+  database: DatabaseSync,
   databasePath: string,
   fromVersion: number,
   toVersion: number,
@@ -116,7 +117,7 @@ function createBackup(
 }
 
 export function applyMigrations(
-  database: Database.Database,
+  database: DatabaseSync,
   databasePath: string,
   logger: Logger,
 ): MigrationStatus {
@@ -135,7 +136,7 @@ export function applyMigrations(
   if (backupPath) logger.info('Created pre-migration database backup', { backupPath });
 
   const appliedAt = new Date().toISOString();
-  const migrate = database.transaction(() => {
+  transaction(database, () => {
     database.exec(migrationTableSql);
     const record = database.prepare(
       `INSERT INTO schema_migrations(version, name, checksum, applied_at)
@@ -146,7 +147,6 @@ export function applyMigrations(
       record.run(migration.version, migration.name, checksum(migration.sql), appliedAt);
     }
   });
-  migrate.immediate();
   logger.info('Applied database migrations', {
     fromVersion,
     toVersion: currentSchemaVersion,

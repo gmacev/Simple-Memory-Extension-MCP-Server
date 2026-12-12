@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto';
 import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import Database from 'better-sqlite3';
+import { DatabaseSync } from 'node:sqlite';
 import * as sqliteVec from 'sqlite-vec';
 import { loadConfig } from '../dist/config.js';
 import { Logger } from '../dist/logger.js';
@@ -30,7 +30,10 @@ function checksum(sql) {
 }
 
 function createV6Fixture(databasePath) {
-  const database = new Database(databasePath);
+  const database = new DatabaseSync(databasePath, {
+    allowExtension: true,
+    enableForeignKeyConstraints: false,
+  });
   sqliteVec.load(database);
   const migrations = [
     ['initial-schema', schemaSql],
@@ -298,7 +301,7 @@ function run() {
   assert(rollbackComplete.status === 'complete', 'the rebuilt rollback generation should complete');
   store.close();
 
-  const inspection = new Database(config.databasePath, { readonly: true });
+  const inspection = new DatabaseSync(config.databasePath, { readOnly: true });
   const vectorSql = inspection
     .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'memory_vectors'")
     .get().sql;

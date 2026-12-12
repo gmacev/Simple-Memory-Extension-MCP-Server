@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import Database from 'better-sqlite3';
+import { DatabaseSync } from 'node:sqlite';
 import * as sqliteVec from 'sqlite-vec';
 import { MemoryService } from '../dist/application/memory-service.js';
 import { loadConfig } from '../dist/config.js';
@@ -136,7 +136,10 @@ async function run() {
     });
     await preparingIndexer.indexRevision(revised.revision.id, false, revised);
 
-    const inspection = new Database(config.databasePath, { readonly: true });
+    const inspection = new DatabaseSync(config.databasePath, {
+      readOnly: true,
+      allowExtension: true,
+    });
     sqliteVec.load(inspection);
     const vectorCount = inspection
       .prepare('SELECT COUNT(*) AS count FROM memory_vectors')

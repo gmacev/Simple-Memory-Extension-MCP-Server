@@ -2,7 +2,7 @@
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import Database from 'better-sqlite3';
+import { DatabaseSync } from 'node:sqlite';
 import { createMemoryService } from '../dist/application/create-service.js';
 import { loadConfig } from '../dist/config.js';
 import { Logger } from '../dist/logger.js';
@@ -40,7 +40,7 @@ async function run() {
     );
     crashedStore.close();
 
-    inspection = new Database(config.databasePath);
+    inspection = new DatabaseSync(config.databasePath);
     inspection
       .prepare(
         "UPDATE index_jobs SET updated_at = '2000-01-01T00:00:00.000Z' WHERE revision_id = ? AND status = 'running'",
@@ -66,7 +66,7 @@ async function run() {
     assert(recovered.indexed === 1, 'startup recovery should index exactly one old job');
     assert(recovered.failed === 0, 'startup recovery should not fail the recovered job');
 
-    inspection = new Database(config.databasePath, { readonly: true });
+    inspection = new DatabaseSync(config.databasePath, { readOnly: true });
     const jobsAfterStartupDrain = inspection
       .prepare('SELECT revision_id, status, attempts FROM index_jobs ORDER BY created_at, id')
       .all();

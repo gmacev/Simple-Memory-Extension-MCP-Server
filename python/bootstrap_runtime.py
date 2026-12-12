@@ -1,6 +1,7 @@
 """Provision the npm package's private Python runtime without pip or a shell."""
 
 import errno
+import gzip
 import hashlib
 import json
 import os
@@ -18,6 +19,8 @@ PROJECT = Path(__file__).resolve().parent
 WINDOWS = sys.platform == "win32"
 EXE = ".exe" if WINDOWS else ""
 CANCELLED = threading.Event()
+# Bump only when the environment construction or layout becomes incompatible.
+ENVIRONMENT_SCHEMA_VERSION = 1
 RUNTIME_RETENTION_SECONDS = 14 * 24 * 60 * 60
 
 
@@ -169,6 +172,16 @@ def prune_unused(current):
                 shutil.rmtree(leases)
 
 
+def prune_snapshots(root):
+    expired = time.time() - RUNTIME_RETENTION_SECONDS
+    for snapshot in root.glob("snapshot-*"):
+        match = re.fullmatch(r"snapshot-([1-9][0-9]{0,8})-[a-zA-Z0-9]{6}", snapshot.name)
+        if not match or snapshot.is_symlink() or not snapshot.is_dir():
+            continue
+        if snapshot.stat().st_mtime < expired and not process_alive(int(match[1])):
+            shutil.rmtree(snapshot)
+
+
 def worker_sources(root, pid):
     source = PROJECT / "src"
     files = sorted(source.rglob("*.py"))
@@ -177,32 +190,64 @@ def worker_sources(root, pid):
     target = root / "workers" / key
     with locked(target.with_suffix(".lock")):
         if not (target / ".ready").is_file():
-            for name, data in contents:
-                destination = target / name
-                destination.parent.mkdir(parents=True, exist_ok=True)
-                destination.write_bytes(data)
-            (target / ".ready").touch()
+            # Only consume the disposable copy created by the Node launcher.
+            if PROJECT.parent != root or not PROJECT.name.startswith("snapshot-"):
+                raise ValueError("Expected a private runtime snapshot")
+            if target.exists():  # Incomplete copy left by an older installer.
+                shutil.rmtree(target)
+            (source / ".ready").touch()
+            source.rename(target)
         register_use(target, pid)
     return target
 
 
-def provision(root, pid):
-    backend = torch_backend()
-    lock = (PROJECT / "uv.lock").read_text(encoding="utf-8")
+def torch_requirements(packages: list[dict]) -> list[str]:
+    # Let uv evaluate the lock's platform markers against the target interpreter.
+    (project,) = (pkg for pkg in packages if pkg["name"] == "simple-memory-models")
+    requirements = []
+    for dep in project["dependencies"]:
+        if dep["name"] == "torch":
+            marker = f"; {dep['marker']}" if "marker" in dep else ""
+            requirements.append(f"torch=={dep['version']}{marker}")
+    if not requirements:
+        raise ValueError("Missing locked torch dependency")
+    return requirements
+
+
+def environment_key(lock: str, backend: str) -> str:
     # Updating the npm release version also updates the editable project's
     # version. The environment installs only its dependencies.
     dependency_lock = re.sub(
         r'(name = "simple-memory-models"\nversion = ")[^"]+', r"\g<1>project", lock, count=1
     )
     optimizer = PROJECT / "optimize_imports.py"
-    key = digest(
+    # 3.15.1 hashed its entire bootstrap file. Freeze those exact bytes as the
+    # v1 salt (git show 17e1779:python/bootstrap_runtime.py). Never execute them.
+    # Drop the archive when the environment format next changes.
+    salt = (
+        gzip.decompress(Path(__file__).with_name("environment-v1.gz").read_bytes())
+        if ENVIRONMENT_SCHEMA_VERSION == 1
+        else str(ENVIRONMENT_SCHEMA_VERSION).encode()
+    )
+    return digest(
         dependency_lock.encode(),
         optimizer.read_bytes(),
-        Path(__file__).read_bytes(),
+        salt,
         os.fsencode(sys.executable),
         sys.version.encode(),
         backend.encode(),
     )
+
+
+def provision(root, pid):
+    try:
+        prune_snapshots(root)
+    except OSError as error:
+        report(f"Could not remove abandoned snapshots: {error}")
+    backend = torch_backend()
+    lock = (PROJECT / "uv.lock").read_text(encoding="utf-8")
+    key = environment_key(lock, backend)
+    optimizer = PROJECT / "optimize_imports.py"
     environment = root / "environments" / key
     python = environment / ("Scripts" if WINDOWS else "bin") / f"python{EXE}"
     ready = environment.with_suffix(".ready")
@@ -245,21 +290,6 @@ def provision(root, pid):
                     for value in ("--no-install-package", name)
                 ]
                 run([*sync, *skip], env=env)
-                (project,) = [pkg for pkg in packages if pkg["name"] == "simple-memory-models"]
-                torch = [dep for dep in project["dependencies"] if dep["name"] == "torch"]
-                version = subprocess.check_output(
-                    [
-                        python,
-                        "-c",
-                        "import json, sys; from packaging.markers import Marker; "
-                        "print(next(d['version'] for d in json.loads(sys.argv[1]) "
-                        "if 'marker' not in d or Marker(d['marker']).evaluate()))",
-                        json.dumps(torch),
-                    ],
-                    stdin=subprocess.DEVNULL,
-                    timeout=30,
-                    text=True,
-                ).strip()
                 report(f"Selecting PyTorch backend ({backend})")
                 try:
                     run(
@@ -273,7 +303,7 @@ def provision(root, pid):
                             backend,
                             "--only-binary",
                             "torch",
-                            f"torch=={version}",
+                            *torch_requirements(packages),
                         ]
                     )
                 except subprocess.CalledProcessError:

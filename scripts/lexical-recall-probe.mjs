@@ -1,20 +1,18 @@
 #!/usr/bin/env node
 import { randomUUID } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
-// Correctness probe: scoped lexical recall must survive >10,000 global FTS matches.
-// Guards against rank-pool-before-filter designs that starve small restricted spaces.
-import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+// Correctness probe: scoped lexical recall must survive >10,000 global FTS matches.
+// Guards against rank-pool-before-filter designs that starve small restricted spaces.
+import { DatabaseSync } from 'node:sqlite';
 import { loadConfig } from '../dist/config.js';
 import { Indexer } from '../dist/indexing/indexer.js';
 import { Logger } from '../dist/logger.js';
 import { ModelClient } from '../dist/models/model-client.js';
 import { SearchEngine } from '../dist/retrieval/search-engine.js';
 import { MemoryStore } from '../dist/storage/memory-store.js';
-
-const require = createRequire(import.meta.url);
-const Database = require('better-sqlite3');
+import { transaction } from '../dist/storage/sqlite.js';
 
 const dataDir = mkdtempSync(path.join(tmpdir(), 'simple-memory-lexical-recall-'));
 process.env.SIMPLE_MEMORY_DATA_DIR = dataDir;
@@ -34,9 +32,9 @@ async function run() {
   const models = new ModelClient(config, logger);
   const indexer = new Indexer(config, store, models, logger);
   const searchEngine = new SearchEngine(config, store, models, logger);
-  const seedConnection = new Database(config.databasePath);
-  seedConnection.pragma('journal_mode = WAL');
-  seedConnection.pragma('foreign_keys = ON');
+  const seedConnection = new DatabaseSync(config.databasePath);
+  seedConnection.exec('PRAGMA journal_mode = WAL');
+  seedConnection.exec('PRAGMA foreign_keys = ON');
 
   try {
     for (const id of ['recall-noise-a', 'recall-noise-b', 'recall-target']) {
@@ -64,7 +62,7 @@ async function run() {
        VALUES (?, ?, ?, ?, ?, ?, '')`,
     );
 
-    seedConnection.transaction(() => {
+    transaction(seedConnection, () => {
       for (let index = 0; index < NOISE_COUNT; index += 1) {
         const spaceId = index % 2 === 0 ? 'recall-noise-a' : 'recall-noise-b';
         const memoryId = randomUUID();
@@ -77,7 +75,7 @@ async function run() {
         insertSegment.run(segmentId, memoryId, revisionId, spaceId, text, randomUUID());
         insertFts.run(segmentId, memoryId, revisionId, spaceId, title, text);
       }
-    })();
+    });
 
     // Scoped-space targets. The weak record must rank below every seeded match
     // globally: single occurrence of the term inside a long document.

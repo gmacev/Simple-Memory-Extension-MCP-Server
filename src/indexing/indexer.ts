@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import type { AppConfig } from '../config.js';
 import type { MemoryRecord, SegmentRecord } from '../domain/types.js';
 import type { Logger } from '../logger.js';
-import type { ManagedModelRuntime } from '../models/managed-runtime.js';
+import type { ModelReadiness } from '../models/managed-runtime.js';
 import type { ModelClient } from '../models/model-client.js';
 import type { ClaimedIndexJob, MemoryStore } from '../storage/memory-store.js';
 import { createSegments } from './projector.js';
@@ -35,7 +35,7 @@ export class Indexer {
     private readonly store: MemoryStore,
     private readonly models: ModelClient,
     private readonly logger: Logger,
-    private readonly modelRuntime: ManagedModelRuntime | null = null,
+    private readonly modelRuntime: ModelReadiness | null = null,
   ) {}
 
   private async exactTokenize(segments: SegmentRecord[]): Promise<SegmentRecord[]> {

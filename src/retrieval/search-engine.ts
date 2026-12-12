@@ -10,7 +10,7 @@ import type {
   SearchTemporalContext,
 } from '../domain/types.js';
 import type { Logger } from '../logger.js';
-import type { ManagedModelRuntime } from '../models/managed-runtime.js';
+import type { ModelReadiness } from '../models/managed-runtime.js';
 import type { ModelClient } from '../models/model-client.js';
 import type { MemoryStore, RankedSegment } from '../storage/memory-store.js';
 import { passageRef } from './passage-ref.js';
@@ -280,7 +280,7 @@ export class SearchEngine {
     private readonly store: MemoryStore,
     private readonly models: ModelClient,
     private readonly logger: Logger,
-    private readonly modelRuntime: ManagedModelRuntime | null = null,
+    private readonly modelRuntime: ModelReadiness | null = null,
   ) {}
 
   public async search(options: SearchOptions): Promise<SearchResponse> {

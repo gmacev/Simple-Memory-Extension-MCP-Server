@@ -14,7 +14,6 @@ import {
   memoryScopes,
   type SpaceAccessLevel,
 } from '../access/authorization.js';
-import { createOAuthRuntime } from '../access/oauth.js';
 import type { MemoryService } from '../application/memory-service.js';
 import type { AppConfig } from '../config.js';
 import type { Logger } from '../logger.js';
@@ -214,6 +213,7 @@ export async function startHttpServer(
       throw new Error('SIMPLE_MEMORY_HTTP_PUBLIC_URL must identify the /mcp endpoint');
     }
     const issuer = requireSecureRemoteUrl(config.access.oauthIssuer, 'SIMPLE_MEMORY_OAUTH_ISSUER');
+    const { createOAuthRuntime } = await import('../access/oauth.js');
     const oauth = await createOAuthRuntime(config.access);
     const resourceMetadataUrl = getOAuthProtectedResourceMetadataUrl(publicUrl);
     app.use(

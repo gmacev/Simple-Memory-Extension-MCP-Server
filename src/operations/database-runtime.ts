@@ -1,9 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { mkdir, open, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import { setTimeout as delay } from 'node:timers/promises';
 import { gt } from 'semver';
-import { openDatabase } from '../storage/sqlite.js';
+import { withProcessLock } from './process-lock.js';
 
 export interface DatabaseRuntimeLease {
   release(): Promise<void>;
@@ -21,32 +20,17 @@ export async function resetEmbeddingRelease(databasePath: string): Promise<void>
   await rm(embeddingReleaseMarker(databasePath), { force: true });
 }
 
-export async function withDatabaseMaintenance<T>(
+export function withDatabaseMaintenance<T>(
   databasePath: string,
   operation: 'schema' | 'embedding',
   run: () => T | Promise<T>,
   signal?: AbortSignal,
 ): Promise<T> {
-  const directory = runtimeDirectory(databasePath);
-  await mkdir(directory, { recursive: true });
-  const lock = openDatabase(path.join(directory, `${operation}.sqlite`), { timeout: 0 });
-  try {
-    while (true) {
-      signal?.throwIfAborted();
-      try {
-        lock.exec('BEGIN IMMEDIATE');
-        break;
-      } catch (error) {
-        if (!(error instanceof Error && 'code' in error && error.code === 'SQLITE_BUSY')) {
-          throw error;
-        }
-        await delay(250, undefined, { signal });
-      }
-    }
-    return await run();
-  } finally {
-    lock.close();
-  }
+  return withProcessLock(
+    path.join(runtimeDirectory(databasePath), `${operation}.sqlite`),
+    run,
+    signal,
+  );
 }
 
 export async function withEmbeddingUpgrade<T>(

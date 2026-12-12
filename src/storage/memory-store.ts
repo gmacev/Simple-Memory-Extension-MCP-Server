@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import path from 'node:path';
-import type Database from 'better-sqlite3';
+import type { DatabaseSync, SQLInputValue, SQLOutputValue, StatementSync } from 'node:sqlite';
 import * as z from 'zod/v4';
 import type { AppConfig } from '../config.js';
 import { MemoryIdentityConflictError } from '../domain/errors.js';
@@ -49,7 +49,7 @@ import { passageRef } from '../retrieval/passage-ref.js';
 import { passageText, segmentTimes } from '../retrieval/temporal.js';
 import { compileSchema } from '../validation.js';
 import { applyMigrations, type MigrationStatus } from './migrations/index.js';
-import { loadVectorExtension, openDatabase } from './sqlite.js';
+import { loadVectorExtension, openDatabase, transaction } from './sqlite.js';
 
 type Row = Record<string, unknown>;
 
@@ -103,7 +103,7 @@ interface CandidateFilters {
 
 interface CandidateClauses {
   sql: string;
-  parameters: unknown[];
+  parameters: SQLInputValue[];
 }
 
 interface RevisionRelations {
@@ -346,10 +346,10 @@ function canonicalRevisionPayload(
 }
 
 export class MemoryStore {
-  private readonly database: Database.Database;
+  private readonly database: DatabaseSync;
   private readonly migrations: MigrationStatus;
   private readonly ensuredModelProfileIds = new Set<string>();
-  private readonly statements = new Map<string, Database.Statement<unknown[], Row>>();
+  private readonly statements = new Map<string, StatementSync>();
   public readonly vectorAvailable: boolean;
 
   public constructor(
@@ -358,11 +358,16 @@ export class MemoryStore {
   ) {
     mkdirSync(path.dirname(config.databasePath), { recursive: true });
     this.database = openDatabase(config.databasePath);
-    this.database.pragma('journal_mode = WAL');
-    this.database.pragma('foreign_keys = ON');
-    this.database.pragma('busy_timeout = 5000');
-    this.database.pragma('temp_store = MEMORY');
-    this.database.pragma('cache_size = -16000');
+    if (!this.database.prepare("SELECT 1 FROM pragma_module_list WHERE name = 'fts5'").get()) {
+      this.database.close();
+      throw new Error(
+        'Simple Memory requires a Node.js build with SQLite FTS5 (Node 22.16+ or 24+).',
+      );
+    }
+    this.database.exec('PRAGMA journal_mode = WAL');
+    this.database.exec('PRAGMA foreign_keys = ON');
+    this.database.exec('PRAGMA temp_store = MEMORY');
+    this.database.exec('PRAGMA cache_size = -16000');
     let vectorExtensionLoaded = false;
     try {
       loadVectorExtension(this.database);
@@ -389,7 +394,7 @@ export class MemoryStore {
       vectorAvailable = true;
     }
     this.vectorAvailable = vectorAvailable;
-    this.database.pragma('optimize = 0x10002');
+    this.database.exec('PRAGMA optimize = 0x10002');
   }
 
   private ensureVectorTables(): boolean {
@@ -401,7 +406,7 @@ export class MemoryStore {
       )`,
     );
     let initializedCurrentVectors = false;
-    const initializeCurrentVectors = this.database.transaction(() => {
+    transaction(this.database, () => {
       const currentVectorTableExists =
         this.database
           .prepare(
@@ -457,7 +462,6 @@ export class MemoryStore {
         initializedCurrentVectors = true;
       }
     });
-    initializeCurrentVectors.immediate();
     return initializedCurrentVectors;
   }
 
@@ -473,25 +477,28 @@ export class MemoryStore {
       .run(now());
   }
 
-  private prepare(sql: string): Database.Statement<unknown[], Row> {
+  private prepare(sql: string): StatementSync {
     let statement = this.statements.get(sql);
     if (!statement) {
       if (this.statements.size >= MAX_CACHED_STATEMENTS) this.statements.clear();
-      statement = this.database.prepare<unknown[], Row>(sql);
+      statement = this.database.prepare(sql);
       this.statements.set(sql, statement);
     }
     return statement;
   }
 
-  private allRows(sql: string, ...parameters: unknown[]): Row[] {
+  private allRows(sql: string, ...parameters: SQLInputValue[]): Row[] {
     return this.prepare(sql).all(...parameters);
   }
 
-  private getRow(sql: string, ...parameters: unknown[]): Row | undefined {
+  private getRow(
+    sql: string,
+    ...parameters: SQLInputValue[]
+  ): Record<string, SQLOutputValue> | undefined {
     return this.prepare(sql).get(...parameters);
   }
 
-  private requireRow(sql: string, ...parameters: unknown[]): Row {
+  private requireRow(sql: string, ...parameters: SQLInputValue[]): Record<string, SQLOutputValue> {
     const row = this.getRow(sql, ...parameters);
     if (!row) throw new Error('Database invariant failed: expected a row');
     return row;
@@ -547,7 +554,7 @@ export class MemoryStore {
 
   public listSpaces(filters: SpaceListFilters = {}): SpaceListPage {
     const clauses: string[] = [];
-    const parameters: unknown[] = [];
+    const parameters: SQLInputValue[] = [];
     if (filters.spaceIds !== undefined) {
       if (filters.spaceIds.length === 0) clauses.push('0 = 1');
       else {
@@ -563,7 +570,7 @@ export class MemoryStore {
     clauses.push(state === 'active' ? 'deleted_at IS NULL' : 'deleted_at IS NOT NULL');
 
     const normalizedQuery = filters.query?.normalize('NFKC').trim().toLocaleLowerCase() || null;
-    const rankParameters: unknown[] = [];
+    const rankParameters: SQLInputValue[] = [];
     let rankSql = '0';
     if (normalizedQuery) {
       const escaped = escapeLike(normalizedQuery);
@@ -595,7 +602,7 @@ export class MemoryStore {
 
     const fingerprint = spaceListFingerprint(filters);
     const outerClauses: string[] = [];
-    const outerParameters: unknown[] = [];
+    const outerParameters: SQLInputValue[] = [];
     if (filters.cursor) {
       const cursor = decodeSpaceCursor(filters.cursor);
       if (cursor.fingerprint !== fingerprint) {
@@ -658,13 +665,12 @@ export class MemoryStore {
     const existing = this.getRow('SELECT * FROM spaces WHERE id = ?', spaceId);
     if (!existing) throw new Error(`Memory space not found: ${spaceId}`);
     if (existing.deleted_at !== null) return this.spaceFromRow(existing);
-    const remove = this.database.transaction(() => {
+    transaction(this.database, () => {
       this.database
         .prepare('UPDATE spaces SET deleted_at = ? WHERE id = ? AND deleted_at IS NULL')
         .run(now(), spaceId);
       this.refreshCurrentVectorsForSpace(spaceId);
     });
-    remove.immediate();
     return this.spaceFromRow(this.requireRow('SELECT * FROM spaces WHERE id = ?', spaceId));
   }
 
@@ -672,13 +678,12 @@ export class MemoryStore {
     const existing = this.getRow('SELECT * FROM spaces WHERE id = ?', spaceId);
     if (!existing) throw new Error(`Memory space not found: ${spaceId}`);
     if (existing.deleted_at === null) return this.spaceFromRow(existing);
-    const restore = this.database.transaction(() => {
+    transaction(this.database, () => {
       this.database
         .prepare('UPDATE spaces SET deleted_at = NULL WHERE id = ? AND deleted_at IS NOT NULL')
         .run(spaceId);
       this.refreshCurrentVectorsForSpace(spaceId);
     });
-    restore.immediate();
     return this.spaceFromRow(this.requireRow('SELECT * FROM spaces WHERE id = ?', spaceId));
   }
 
@@ -789,7 +794,7 @@ export class MemoryStore {
       metadata,
       sources: input.sources ?? [],
     });
-    const transaction = this.database.transaction((): string => {
+    const createdId = transaction(this.database, (): string => {
       if (input.idempotencyKey) {
         const existing = this.getRow(
           'SELECT id FROM memories WHERE space_id = ? AND idempotency_key = ?',
@@ -843,7 +848,7 @@ export class MemoryStore {
       this.createIndexJob(revisionId, timestamp);
       return memoryId;
     });
-    return this.getMemory(transaction.immediate());
+    return this.getMemory(createdId);
   }
 
   public memorySpaceId(memoryId: string): string | null {
@@ -895,7 +900,7 @@ export class MemoryStore {
       metadata,
       sources: input.sources ?? [],
     });
-    const transaction = this.database.transaction(() => {
+    transaction(this.database, () => {
       const changed = this.database
         .prepare(
           `UPDATE memories SET current_revision_id = ?, updated_at = ?, index_status = 'pending'
@@ -929,7 +934,6 @@ export class MemoryStore {
       });
       this.createIndexJob(revisionId, timestamp);
     });
-    transaction();
     return this.getMemory(memoryId);
   }
 
@@ -1436,7 +1440,7 @@ export class MemoryStore {
     } else {
       revision = this.getRow(
         'SELECT *, id AS revision_id FROM memory_revisions WHERE id = ?',
-        memory.current_revision_id,
+        String(memory.current_revision_id),
       );
     }
     if (!revision) throw new Error('No memory revision exists at the requested point in time');
@@ -1688,7 +1692,7 @@ export class MemoryStore {
     const clauses: string[] = [
       'EXISTS (SELECT 1 FROM spaces space WHERE space.id = m.space_id AND space.deleted_at IS NULL)',
     ];
-    const parameters: unknown[] = [];
+    const parameters: SQLInputValue[] = [];
     if (filters.spaceId) {
       clauses.push('m.space_id = ?');
       parameters.push(filters.spaceId);
@@ -1793,7 +1797,7 @@ export class MemoryStore {
     );
     const previousTimestamp = Date.parse(String(latestEvent.recorded_at));
     const timestamp = new Date(Math.max(Date.now(), previousTimestamp + 1)).toISOString();
-    const transaction = this.database.transaction(() => {
+    transaction(this.database, () => {
       const redirectGuard =
         state === 'active'
           ? `AND NOT EXISTS (
@@ -1825,7 +1829,6 @@ export class MemoryStore {
         .run(randomUUID(), memoryId, state, timestamp, memoryId);
       this.refreshCurrentVectorsForMemory(memoryId);
     });
-    transaction.immediate();
     return this.getMemory(memoryId);
   }
 
@@ -1837,7 +1840,7 @@ export class MemoryStore {
     requireActiveProfile = false,
   ): void {
     const timestamp = now();
-    const transaction = this.database.transaction(() => {
+    transaction(this.database, () => {
       if (requireActiveProfile && !this.acceptsEmbeddingProfile()) {
         this.deferIndexJob(revisionId);
         return;
@@ -1867,7 +1870,6 @@ export class MemoryStore {
           .run(jobStatus, error ?? null, timestamp, revisionId);
       }
     });
-    transaction.immediate();
   }
 
   public indexSegments(
@@ -1877,7 +1879,7 @@ export class MemoryStore {
     tags: string[],
     options: { preserveExisting?: boolean; requireActiveProfile?: boolean } = {},
   ): void {
-    const transaction = this.database.transaction(() => {
+    transaction(this.database, () => {
       const preserveExisting =
         options.preserveExisting ||
         (options.requireActiveProfile && !this.acceptsEmbeddingProfile());
@@ -1935,7 +1937,6 @@ export class MemoryStore {
       }
       this.projectSegmentTimes(revisionId);
     });
-    transaction.immediate();
   }
 
   private projectSegmentTimes(revisionId: string): void {
@@ -1986,18 +1987,18 @@ export class MemoryStore {
 
     // Check completeness and read under the same snapshot. If work is needed,
     // recheck eligibility under the write lock and read the completed projection there.
-    const projected = this.database.transaction(() =>
-      this.getRow(`${missing} LIMIT 1`, ...candidates.parameters) ? undefined : read(),
-    )();
+    const projected = transaction(
+      this.database,
+      () => (this.getRow(`${missing} LIMIT 1`, ...candidates.parameters) ? undefined : read()),
+      'DEFERRED',
+    );
     if (projected !== undefined) return projected;
-    return this.database
-      .transaction(() => {
-        for (const row of this.allRows(missing, ...candidates.parameters)) {
-          this.projectSegmentTimes(String(row.revision_id));
-        }
-        return read();
-      })
-      .immediate();
+    return transaction(this.database, () => {
+      for (const row of this.allRows(missing, ...candidates.parameters)) {
+        this.projectSegmentTimes(String(row.revision_id));
+      }
+      return read();
+    });
   }
 
   private readTemporalCandidates(
@@ -2100,7 +2101,7 @@ export class MemoryStore {
   ): boolean {
     if (!this.vectorAvailable) throw new Error('sqlite-vec is unavailable');
     if (segments.length !== vectors.length) throw new Error('Segment/vector count mismatch');
-    const transaction = this.database.transaction(() => {
+    return transaction(this.database, () => {
       if (requireActiveProfile && !this.acceptsEmbeddingProfile(modelProfileId)) return false;
       const remove = this.prepare('DELETE FROM memory_vectors WHERE segment_id = ?');
       const removeCurrent = this.prepare('DELETE FROM memory_current_vectors WHERE segment_id = ?');
@@ -2145,7 +2146,7 @@ export class MemoryStore {
       if (isCurrentRevision) {
         this.database
           .prepare('DELETE FROM memory_current_vectors WHERE memory_id = ?')
-          .run(current.memory_id);
+          .run(String(current.memory_id));
       }
       for (let index = 0; index < segments.length; index += 1) {
         const segment = segments[index];
@@ -2163,24 +2164,23 @@ export class MemoryStore {
             segment.id,
             vectorBlob,
             modelProfileId,
-            current.memory_id,
-            current.space_id,
-            current.memory_state,
-            current.space_state,
+            String(current.memory_id),
+            String(current.space_id),
+            String(current.memory_state),
+            String(current.space_state),
             optionalString(current.kind) ?? '',
             optionalNumber(current.confidence) ?? -1,
             optionalNumber(current.salience) ?? -1,
             optionalString(current.valid_from) ?? '',
             optionalString(current.valid_to) ?? VECTOR_UNBOUNDED_FUTURE,
             optionalString(current.expires_at) ?? VECTOR_UNBOUNDED_FUTURE,
-            current.recorded_at,
+            String(current.recorded_at),
           );
         }
         markProfile.run(modelProfileId, segment.id);
       }
       return true;
     });
-    return transaction.immediate();
   }
 
   public acceptsEmbeddingProfile(
@@ -2234,13 +2234,13 @@ export class MemoryStore {
     createdBefore?: string,
     options: { embeddingGenerationId?: string; includeEmbeddingGenerations?: boolean } = {},
   ): ClaimedIndexJob | null {
-    const transaction = this.database.transaction(() => {
+    return transaction(this.database, () => {
       const generationFilter = options.embeddingGenerationId
         ? ' AND embedding_generation_id = ?'
         : options.includeEmbeddingGenerations === false
           ? ' AND embedding_generation_id IS NULL'
           : '';
-      const parameters: unknown[] = [];
+      const parameters: SQLInputValue[] = [];
       if (createdBefore) parameters.push(createdBefore);
       if (options.embeddingGenerationId) parameters.push(options.embeddingGenerationId);
       const job = this.getRow(
@@ -2256,7 +2256,7 @@ export class MemoryStore {
            SET status = 'running', attempts = attempts + 1, error = NULL, updated_at = ?
            WHERE id = ? AND status = 'pending'`,
         )
-        .run(now(), job.id);
+        .run(now(), String(job.id));
       return claimed.changes === 1
         ? {
             id: String(job.id),
@@ -2265,7 +2265,6 @@ export class MemoryStore {
           }
         : null;
     });
-    return transaction();
   }
 
   public revisionForIndex(revisionId: string): MemoryRecord {
@@ -2296,7 +2295,7 @@ export class MemoryStore {
     const clauses: string[] = [
       'EXISTS (SELECT 1 FROM spaces space WHERE space.id = m.space_id AND space.deleted_at IS NULL)',
     ];
-    const parameters: unknown[] = [];
+    const parameters: SQLInputValue[] = [];
     const states = filters.states && filters.states.length > 0 ? filters.states : ['active'];
     const statePlaceholders = states.map(() => '?').join(',');
     if (filters.atTime) {
@@ -2425,7 +2424,7 @@ export class MemoryStore {
     if (terms.length === 0) return [];
     const match = [...new Set(terms)].map((term) => `"${term.replaceAll('"', '""')}"`).join(' OR ');
     const candidates = this.candidateClauses(filters);
-    const prefilterParameters: unknown[] = [];
+    const prefilterParameters: SQLInputValue[] = [];
     let prefilterSql = '';
     if (filters.spaceIds !== undefined) {
       if (filters.spaceIds.length === 0) {
@@ -2586,7 +2585,7 @@ export class MemoryStore {
       'valid_to > ?',
       'expires_at > ?',
     ];
-    const metadataParameters: unknown[] = [
+    const metadataParameters: SQLInputValue[] = [
       modelProfileId,
       ...states,
       validityPoint,
@@ -2621,7 +2620,7 @@ export class MemoryStore {
          WHERE ${metadataClauses.join(' AND ')}
          ORDER BY distance`,
         vectorBlob,
-        candidateK,
+        BigInt(candidateK),
         ...metadataParameters,
       );
       if (nearest.length === 0) return [];
@@ -2722,7 +2721,7 @@ export class MemoryStore {
       .update(stableStringify(canonicalRequest), 'utf8')
       .digest('hex');
 
-    const transaction = this.database.transaction((): string => {
+    const operationId = transaction(this.database, (): string => {
       if (idempotencyKey) {
         const existing = this.getRow(
           `SELECT id, request_hash FROM memory_merge_operations
@@ -2817,7 +2816,7 @@ export class MemoryStore {
         )
         .run(
           operationId,
-          canonical.space_id,
+          String(canonical.space_id),
           input.canonicalMemoryId,
           input.expectedCanonicalRevisionId,
           actorId,
@@ -2882,7 +2881,6 @@ export class MemoryStore {
       return operationId;
     });
 
-    const operationId = transaction.immediate();
     return this.mergeResult(operationId);
   }
 
@@ -2909,7 +2907,7 @@ export class MemoryStore {
     const metadataJson = stableStringify(metadata);
     const validFrom = input.validFrom ?? null;
     const validTo = input.validTo ?? null;
-    const create = this.database.transaction((): MemoryLink => {
+    return transaction(this.database, (): MemoryLink => {
       const existing = this.getRow(
         `SELECT * FROM memory_links
          WHERE from_space_id = ? AND to_space_id = ?
@@ -2961,7 +2959,6 @@ export class MemoryStore {
         );
       return link;
     });
-    return create.immediate();
   }
 
   private linkFromRow(row: Row): MemoryLink {
@@ -3291,7 +3288,7 @@ export class MemoryStore {
     const metadata = input.metadata ?? {};
     const idempotencyKey = input.idempotencyKey?.trim() || null;
 
-    const transaction = this.database.transaction((): MemoryFeedback => {
+    return transaction(this.database, (): MemoryFeedback => {
       const existing = idempotencyKey
         ? this.getRow(
             'SELECT * FROM memory_feedback WHERE memory_id = ? AND idempotency_key = ?',
@@ -3365,7 +3362,6 @@ export class MemoryStore {
         this.requireRow('SELECT * FROM memory_feedback WHERE id = ?', id),
       );
     });
-    return transaction.immediate();
   }
 
   public listFeedback(filters: MemoryFeedbackListFilters): MemoryFeedbackListPage {
@@ -3385,7 +3381,7 @@ export class MemoryStore {
       );
     }
     const clauses = ['memory_id = ?'];
-    const parameters: unknown[] = [filters.memoryId];
+    const parameters: SQLInputValue[] = [filters.memoryId];
     if (filters.revisionId) {
       clauses.push('revision_id = ?');
       parameters.push(filters.revisionId);
@@ -3488,7 +3484,7 @@ export class MemoryStore {
       ...scopedParameters,
     );
     return {
-      database: this.database.name,
+      database: this.config.databasePath,
       schemaVersion: this.migrations.toVersion,
       vectorAvailable: this.vectorAvailable,
       memories: counts,
@@ -3598,7 +3594,7 @@ export class MemoryStore {
     const timestamp = now();
     const resumesCurrentGeneration = existing != null && Number(existing.is_current) === 1;
     const cutoff = resumesCurrentGeneration ? String(existing.revision_cutoff) : timestamp;
-    const prepare = this.database.transaction(() => {
+    transaction(this.database, () => {
       if (!existing) {
         this.database
           .prepare(
@@ -3694,7 +3690,7 @@ export class MemoryStore {
          ) VALUES (?, ?, 'pending', 0, ?, ?, ?)`,
       );
       for (const revision of revisions) {
-        insert.run(randomUUID(), revision.id, timestamp, timestamp, id);
+        insert.run(randomUUID(), String(revision.id), timestamp, timestamp, id);
       }
       this.database
         .prepare(
@@ -3710,7 +3706,6 @@ export class MemoryStore {
         )
         .run(timestamp, id);
     });
-    prepare.immediate();
     const progress = this.embeddingGenerationProgress(profile);
     if (!progress) throw new Error('Embedding generation was not created');
     return progress;
@@ -3750,9 +3745,10 @@ export class MemoryStore {
 
   public finishReadyEmbeddingGenerations(): number {
     const timestamp = now();
-    return this.database
-      .prepare(
-        `UPDATE embedding_index_generations AS generation
+    return Number(
+      this.database
+        .prepare(
+          `UPDATE embedding_index_generations AS generation
          SET status = 'complete', completed_at = ?, error = NULL, updated_at = ?
          WHERE status = 'running' AND is_current = 1
            AND EXISTS (
@@ -3762,8 +3758,9 @@ export class MemoryStore {
              SELECT 1 FROM index_jobs job
              WHERE job.embedding_generation_id = generation.id AND job.status != 'complete'
            )`,
-      )
-      .run(timestamp, timestamp).changes;
+        )
+        .run(timestamp, timestamp).changes,
+    );
   }
 
   public queueAllCurrentForReindex(): number {
@@ -3775,7 +3772,7 @@ export class MemoryStore {
     );
     const timestamp = now();
     let queued = 0;
-    const transaction = this.database.transaction(() => {
+    transaction(this.database, () => {
       const insert = this.prepare(
         `INSERT INTO index_jobs(id, revision_id, status, attempts, created_at, updated_at)
          VALUES (?, ?, 'pending', 0, ?, ?)`,
@@ -3795,7 +3792,6 @@ export class MemoryStore {
         queued += 1;
       }
     });
-    transaction();
     return queued;
   }
 
@@ -3832,7 +3828,7 @@ export class MemoryStore {
       members: this.allRows(
         `SELECT duplicate_memory_id, duplicate_revision_id FROM memory_merge_members
          WHERE operation_id = ? ORDER BY duplicate_memory_id`,
-        operation.id,
+        String(operation.id),
       ).map((member) => ({
         memoryId: String(member.duplicate_memory_id),
         revisionId: String(member.duplicate_revision_id),
@@ -3869,7 +3865,7 @@ export class MemoryStore {
   }
 
   public compact(): void {
-    this.database.pragma('wal_checkpoint(TRUNCATE)');
+    this.database.exec('PRAGMA wal_checkpoint(TRUNCATE)');
     this.database.exec('VACUUM');
   }
 
@@ -3939,8 +3935,7 @@ export class MemoryStore {
     const memory = this.getRow('SELECT space_id FROM memories WHERE id = ?', memoryId);
     if (!memory) return false;
     this.assertSpace(String(memory.space_id));
-    const transaction = this.database.transaction(() => this.deleteMemoryRows(memoryId));
-    transaction();
+    transaction(this.database, () => this.deleteMemoryRows(memoryId));
     return true;
   }
 
@@ -3948,15 +3943,14 @@ export class MemoryStore {
     const ids = this.allRows("SELECT id FROM memories WHERE state = 'deleted'").map((row) =>
       String(row.id),
     );
-    const transaction = this.database.transaction(() => {
+    transaction(this.database, () => {
       for (const memoryId of ids) this.deleteMemoryRows(memoryId);
     });
-    transaction();
     return ids.length;
   }
 
   public close(): void {
-    this.database.pragma('optimize');
+    this.database.exec('PRAGMA optimize');
     this.database.close();
   }
 }

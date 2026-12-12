@@ -4,7 +4,9 @@ Local, persistent memory for MCP agents. Store and recall facts, decisions, and 
 
 ## Installation
 
-Install Node.js 22 or newer and configure your MCP client below. The examples use npm 11.16 or newer. The first launch needs internet access to set up private Python and download the models. Text search works while the models load.
+Use Node.js 22.16 or later in the 22.x series, or Node.js 24 and newer. Simple Memory uses Node's built-in SQLite with FTS5, so switching between supported Node versions requires no native module rebuild. Configure your MCP client below.
+
+The first launch needs internet access to set up private Python and download the models. Text search works while the models load.
 
 Supported platforms are Windows x64, Linux glibc x64 and ARM64, Intel macOS, and Apple Silicon on macOS 14 or newer.
 
@@ -18,7 +20,7 @@ Add this to `~/.codex/config.toml`.
 ```toml
 [mcp_servers.simple-memory]
 command = "npx"
-args = ["--yes", "--prefer-online", "--allow-scripts=better-sqlite3", "simple-memory-extension-mcp-server@latest"]
+args = ["--yes", "--prefer-online", "simple-memory-extension-mcp-server@latest"]
 startup_timeout_sec = 120
 ```
 
@@ -30,7 +32,7 @@ startup_timeout_sec = 120
 Run:
 
 ```bash
-claude mcp add --scope user simple-memory -- npx --yes --prefer-online --allow-scripts=better-sqlite3 simple-memory-extension-mcp-server@latest
+claude mcp add --scope user simple-memory -- npx --yes --prefer-online simple-memory-extension-mcp-server@latest
 ```
 
 </details>
@@ -45,7 +47,7 @@ Add this to `~/.cursor/mcp.json`:
   "mcpServers": {
     "simple-memory": {
       "command": "npx",
-      "args": ["--yes", "--prefer-online", "--allow-scripts=better-sqlite3", "simple-memory-extension-mcp-server@latest"]
+      "args": ["--yes", "--prefer-online", "simple-memory-extension-mcp-server@latest"]
     }
   }
 }
@@ -59,7 +61,7 @@ Add this to `~/.cursor/mcp.json`:
 Run:
 
 ```bash
-copilot mcp add simple-memory -- npx --yes --prefer-online --allow-scripts=better-sqlite3 simple-memory-extension-mcp-server@latest
+copilot mcp add simple-memory -- npx --yes --prefer-online simple-memory-extension-mcp-server@latest
 ```
 
 </details>
@@ -74,7 +76,7 @@ Add this to `~/.gemini/config/mcp_config.json`:
   "mcpServers": {
     "simple-memory": {
       "command": "npx",
-      "args": ["--yes", "--prefer-online", "--allow-scripts=better-sqlite3", "simple-memory-extension-mcp-server@latest"]
+      "args": ["--yes", "--prefer-online", "simple-memory-extension-mcp-server@latest"]
     }
   }
 }
@@ -140,20 +142,20 @@ Set `SIMPLE_MEMORY_DATA_DIR` or `SIMPLE_MEMORY_DB_PATH` to change the database l
 Use `memoryctl` to check configuration and manage backups.
 
 ```bash
-npx --yes --allow-scripts=better-sqlite3 --package=simple-memory-extension-mcp-server@latest memoryctl config validate
-npx --yes --allow-scripts=better-sqlite3 --package=simple-memory-extension-mcp-server@latest memoryctl config show
+npx --yes --package=simple-memory-extension-mcp-server@latest memoryctl config validate
+npx --yes --package=simple-memory-extension-mcp-server@latest memoryctl config show
 ```
 
 You can back up a running server.
 
 ```bash
-npx --yes --allow-scripts=better-sqlite3 --package=simple-memory-extension-mcp-server@latest memoryctl backup /absolute/path/to/memory-backup.db
+npx --yes --package=simple-memory-extension-mcp-server@latest memoryctl backup /absolute/path/to/memory-backup.db
 ```
 
 Stop every Simple Memory process before restoring a backup.
 
 ```bash
-npx --yes --allow-scripts=better-sqlite3 --package=simple-memory-extension-mcp-server@latest memoryctl restore /absolute/path/to/memory-backup.db --confirm
+npx --yes --package=simple-memory-extension-mcp-server@latest memoryctl restore /absolute/path/to/memory-backup.db --confirm
 ```
 
 HTTP deployments expose `/healthz` and `/readyz`. Run `npm run verify` to check a local checkout.

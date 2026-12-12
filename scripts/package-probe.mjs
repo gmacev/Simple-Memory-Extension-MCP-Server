@@ -324,17 +324,6 @@ try {
       true,
       'old process must not report a compatible active index',
     );
-    const deferred = await call(
-      'memory_create',
-      {
-        title: 'Lighthouse spare supplies',
-        content: 'The lantern has a spare battery in the office cupboard.',
-      },
-      previousClient,
-    );
-    assert.equal(deferred.indexStatus, 'pending');
-    await waitForIndexed(2);
-    assert.equal(dbValue('SELECT index_status FROM memories WHERE id = ?', deferred.id), 'ready');
     assert.equal(
       (await readdir(path.join(runtime, 'workers'))).filter((file) => /^[a-f0-9]{24}$/u.test(file))
         .length,
@@ -342,6 +331,48 @@ try {
       'worker files should update without recreating the Python environment',
     );
   }
+  // Both versions stay connected. Each must see the other writer's commits.
+  const sessions = [
+    { server: previousClient, item: 'sextant' },
+    { server: client, item: 'compass' },
+  ];
+  const writes = await Promise.all(
+    sessions.map(({ server, item }) =>
+      call('memory_create', { title: 'Spare supplies', content: `Stored a ${item}.` }, server),
+    ),
+  );
+  assert.notEqual(writes[0].id, writes[1].id);
+  if (models) {
+    assert.equal(writes[0].indexStatus, 'pending');
+    await waitForIndexed(3);
+    for (const write of writes) {
+      assert.equal(dbValue('SELECT index_status FROM memories WHERE id = ?', write.id), 'ready');
+    }
+  }
+  await Promise.all(
+    sessions.map(async ({ server }, index) => {
+      const peer = 1 - index;
+      const memoryId = writes[peer].id;
+      const read = await call('memory_get', { memoryId }, server);
+      assert.equal(read.id, memoryId);
+      const query = sessions[peer].item;
+      const search = await call('memory_search', { query, mode: 'lexical' }, server);
+      assert.equal(search.results[0]?.id, memoryId);
+    }),
+  );
+
+  // Relaunch only the older session through the same @latest cache.
+  await previousClient.close();
+  previousClient = undefined;
+  concurrentClient = await connect(distribution, { HF_HUB_OFFLINE: '1' });
+  assert.equal(concurrentClient.getServerVersion()?.version, upgrade.pack.version);
+  for (const session of [client, concurrentClient]) {
+    const status = await call('memory_status', {}, session);
+    assert.equal(status.schemaVersion, upgraded.schemaVersion);
+    assert.equal(status.memories.total, 3);
+  }
+  assert.equal(dbValue('PRAGMA integrity_check'), 'ok');
+  assert.equal(dbValue('PRAGMA foreign_key_check'), undefined);
   if (process.env.SIMPLE_MEMORY_PACKAGE_OUTPUT) {
     await copyFile(tarball, process.env.SIMPLE_MEMORY_PACKAGE_OUTPUT);
   }

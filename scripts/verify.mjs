@@ -7,6 +7,7 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const npmCli = process.env.npm_execpath;
 if (!npmCli) throw new Error('npm run verify must be launched through npm');
 const checks = [
+  [process.execPath, ['scripts/sync-version.mjs']],
   [process.execPath, [npmCli, 'run', 'build']],
   [process.execPath, [npmCli, 'run', 'lint']],
   [process.execPath, ['scripts/managed-runtime-probe.mjs']],

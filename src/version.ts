@@ -1,1 +1,3 @@
-export const SIMPLE_MEMORY_VERSION = '3.16.0';
+import pkg from '../package.json' with { type: 'json' };
+
+export const SIMPLE_MEMORY_VERSION = pkg.version;

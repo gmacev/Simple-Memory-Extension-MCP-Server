@@ -278,6 +278,17 @@ try {
     ? dbValue('SELECT id FROM embedding_index_generations WHERE is_current = 1')
     : undefined;
   const environments = models ? await readdir(path.join(runtime, 'environments')) : [];
+  if (models) {
+    const ready = environments.find((entry) => entry.endsWith('.ready'));
+    assert.ok(ready, 'managed Python environment should be ready');
+    const python = path.join(
+      runtime,
+      'environments',
+      path.basename(ready, '.ready'),
+      process.platform === 'win32' ? 'Scripts/python.exe' : 'bin/python',
+    );
+    execFileSync(python, ['-I', 'python/tests/transformers_import_probe.py'], { stdio: 'inherit' });
+  }
   if (models && process.platform === 'win32') {
     const installDir = path.join(runtime, 'tools', 'python');
     const minorLink = (await readdir(installDir, { withFileTypes: true })).find(

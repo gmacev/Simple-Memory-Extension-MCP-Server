@@ -47,6 +47,13 @@ def assignment_solver(source: str) -> str:
 
 def transformer_edits(version: str) -> dict[str, list[tuple[str, str]]]:
     edits = {
+        # Match the Path cache key used by transformers/__init__.py. Passing the
+        # __init__.py filename instead rescans the same tree before normalizing it.
+        # Keep the distinct prefixed and unprefixed export maps.
+        "models/__init__.py": [
+            ("    import sys\n", "    import sys\n    from pathlib import Path\n"),
+            ("define_import_structure(_file)", "define_import_structure(Path(_file).parent)"),
+        ],
         "generation/candidate_generator.py": [
             ("if is_sklearn_available():\n    from sklearn.metrics import roc_curve\n\n", ""),
             (

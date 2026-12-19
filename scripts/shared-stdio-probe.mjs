@@ -32,14 +32,17 @@ const config = loadConfig();
 const endpoint = await localEndpoint(config);
 const clients = new Set();
 const hosts = new Set();
-async function open(env = {}) {
+async function open(env = {}, mode = 'auto') {
   const transport = new StdioClientTransport({
     command: process.execPath,
     args: [path.resolve('dist/index.js')],
     env: { ...process.env, ...env },
     stderr: 'inherit',
   });
-  const client = new Client({ name: 'shared-host-probe', version: '1' });
+  const client = new Client(
+    { name: 'shared-host-probe', version: '1' },
+    { versionNegotiation: { mode } },
+  );
   clients.add(client);
   await client.connect(transport);
   async function call(name, args = {}) {
@@ -139,6 +142,31 @@ time.sleep(60)
   process.kill(worker, 0);
   await second.client.close();
   await Promise.all([waitExited(worker), waitExited(launcher), waitExited(first.pid)]);
+
+  // Hold a real write between SQLite commit and the indexing response. Killing
+  // its host must fail the call without repeating a non-idempotent create.
+  await writeFile(path.join(pkg, 'worker.py'), 'import sys\nsys.stdin.read()\n');
+  const writer = await open(env);
+  const observer = await open(env, 'legacy');
+  const interrupted = assert.rejects(
+    writer.call('memory_create', {
+      title: 'Interrupted write',
+      content: 'Store exactly once',
+      waitForIndex: true,
+    }),
+    /outcome unknown/i,
+  );
+  for (let i = 0; i < 100 && !(await observer.status()).memories.total; i++) await delay(50);
+  assert.equal((await observer.status()).memories.total, 1);
+  process.kill(writer.pid, 'SIGKILL');
+  await interrupted;
+  await waitExited(writer.pid);
+  const recovered = await writer.status();
+  hosts.add(recovered.serverPid);
+  assert.notEqual(recovered.serverPid, writer.pid);
+  assert.equal((await observer.status()).serverPid, recovered.serverPid);
+  assert.equal(recovered.memories.total, 1);
+  await Promise.all([writer.client.close(), observer.client.close()]);
 }
 
 try {
@@ -223,8 +251,13 @@ try {
   // Kill a scratch host, leaving its discovery ticket behind. An authenticated
   // reconnect must start a fresh host and retain previously committed writes.
   const priorLog = await readFile(endpoint.log);
-  const failed = await open();
+  // Legacy connects directly. Auto negotiation first runs a disposable SDK
+  // probe, which can create and close an extra host and rotate the log again.
+  const failed = await open({}, 'legacy');
   assert.deepEqual(await readFile(`${endpoint.log}.previous`), priorLog);
+  const modern = await open();
+  assert.equal(modern.pid, failed.pid);
+  assert.equal(modern.client.getProtocolEra(), 'modern');
   const markers = await readdir(`${config.databasePath}.runtime`);
   assert.ok(markers.some((name) => name.startsWith(`server-${failed.pid}-`)));
   process.kill(failed.pid, 'SIGKILL');
@@ -232,6 +265,10 @@ try {
   const restarted = await Promise.all([open(), open()]);
   assert.notEqual(restarted[0].pid, failed.pid);
   assert.equal(restarted[0].pid, restarted[1].pid);
+  for (const survivor of [failed, modern]) {
+    assert.equal((await survivor.status()).serverPid, restarted[0].pid);
+    assert.equal((await survivor.call('memory_get', { memoryId: memory.id })).id, memory.id);
+  }
   assert.equal((await restarted[1].call('memory_get', { memoryId: memory.id })).id, memory.id);
 } finally {
   await Promise.allSettled([...clients].map((c) => c.close()));

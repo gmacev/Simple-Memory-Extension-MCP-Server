@@ -14,6 +14,7 @@ const checks = [
   [process.execPath, ['scripts/sqlite-probe.mjs']],
   [process.execPath, ['scripts/protocol-probe.mjs']],
   [process.execPath, ['scripts/shared-stdio-probe.mjs']],
+  [process.execPath, ['scripts/stdio-session-probe.mjs']],
   [process.execPath, ['scripts/structured-output-probe.mjs']],
   [process.execPath, ['scripts/cross-space-links-probe.mjs']],
   [process.execPath, ['scripts/lexical-recall-probe.mjs']],

@@ -101,6 +101,8 @@ export function address(endpoint: LocalEndpoint, key: Buffer): string {
     : path.join(path.dirname(endpoint.ticket), `${name}.sock`);
 }
 
+export class HostDisconnectedError extends Error {}
+
 // Consume exactly the handshake bytes. Leave the stream paused for the MCP SDK.
 function read(socket: Socket, length: number): Promise<Buffer> {
   return new Promise((resolve, reject) => {
@@ -112,7 +114,7 @@ function read(socket: Socket, length: number): Promise<Buffer> {
     }
     function closed() {
       clear();
-      reject(new Error('Local host closed during authentication'));
+      reject(new HostDisconnectedError('Local host closed during authentication'));
     }
     function receive() {
       const bytes: unknown = socket.read(length);

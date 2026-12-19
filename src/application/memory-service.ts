@@ -132,6 +132,16 @@ export class MemoryService {
   private worker?: Promise<void>;
   private wake = new AbortController();
 
+  public runModelTasks(signal: AbortSignal): Promise<void> {
+    if (signal.aborted || this.shutdown.signal.aborted) return Promise.resolve();
+    try {
+      this.models.preloadImports();
+    } catch (error) {
+      this.logger.warn('Could not start model imports', { error: String(error) });
+    }
+    return this.runIndexWorker(signal);
+  }
+
   public runIndexWorker(signal?: AbortSignal): Promise<void> {
     this.worker ??= this.drainLoop(
       signal ? AbortSignal.any([signal, this.shutdown.signal]) : this.shutdown.signal,
@@ -471,6 +481,7 @@ export class MemoryService {
       ...storageStatus,
       modelsEnabled: this.config.modelsEnabled,
       ...runtimeStatus,
+      serverPid: process.pid,
       modelLauncherPid: this.models.launcherPid,
       modelWorkerPid: this.models.workerPid,
       modelWorkerStarts: this.models.processStarts,

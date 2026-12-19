@@ -14,10 +14,7 @@ export interface ModelReadiness {
   requireReady(): void;
 }
 
-type StartupService = Pick<
-  MemoryService,
-  'warmModels' | 'upgradeEmbeddingIndex' | 'runIndexWorker'
->;
+type StartupService = Pick<MemoryService, 'warmModels' | 'upgradeEmbeddingIndex' | 'runModelTasks'>;
 
 export class ManagedModelRuntime implements ModelReadiness {
   private paths: WorkerPaths | undefined;
@@ -98,7 +95,7 @@ export class ManagedModelRuntime implements ModelReadiness {
     try {
       await this.initialize(service, signal);
       this.state = 'ready';
-      await service.runIndexWorker(signal);
+      await service.runModelTasks(signal);
     } catch (error) {
       if (signal.aborted) return;
       this.state = 'failed';

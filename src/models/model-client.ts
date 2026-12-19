@@ -81,6 +81,12 @@ export class ModelClient {
     this.scheduler = new InferenceScheduler(config, this.transport, logger);
   }
 
+  public preloadImports(): void {
+    // Python imports the runtime before reading stdin. Leave the scheduler free
+    // for the first real request and keep model weights lazy.
+    this.transport.ensureStarted();
+  }
+
   public get processStarts(): number {
     return this.transport.processStarts;
   }

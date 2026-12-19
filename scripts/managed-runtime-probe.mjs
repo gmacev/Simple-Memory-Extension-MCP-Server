@@ -38,7 +38,7 @@ test('provision and warm-up failures remain retryable until indexing is ready', 
         upgrades++;
         assert.throws(() => runtime.requireReady(), /preparing/u);
       },
-      async runIndexWorker(signal) {
+      async runModelTasks(signal) {
         assert.equal(signal, controller.signal);
         runtime.requireReady();
         drains++;

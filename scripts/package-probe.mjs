@@ -240,6 +240,10 @@ try {
     if (result.status === 'rejected') throw result.reason;
   }
   const initial = starts[0].value;
+  const details = (server) => call('memory_status', { includeDetails: true }, server);
+  const originalHost = (await details(client)).serverPid;
+  assert.ok(originalHost);
+  assert.equal((await details(concurrentClient)).serverPid, originalHost);
   const memory = {
     title: 'Archived lighthouse equipment',
     content: 'The lighthouse keeper stores the emergency radio in a blue locker.',
@@ -267,6 +271,10 @@ try {
     });
     assert.equal(semantic.results[0]?.id, id);
     assert.ok(!semantic.degraded, semantic.degradationReason);
+    const loaded = await details(client);
+    assert.ok(loaded.modelWorkerPid);
+    assert.equal(loaded.modelWorkerStarts, 1);
+    assert.equal((await details(concurrentClient)).modelWorkerPid, loaded.modelWorkerPid);
   }
   // Release the extra process before npx installs the upgrade, particularly on Windows.
   await concurrentClient.close();
@@ -305,6 +313,10 @@ try {
   client = await connect(distribution, { HF_HUB_OFFLINE: '1' });
   assert.equal(client.getServerVersion()?.version, upgrade.pack.version);
   const upgraded = await call('memory_status');
+  const upgradedHost = (await details(client)).serverPid;
+  assert.ok(upgradedHost);
+  assert.notEqual(upgradedHost, originalHost);
+  assert.equal((await details(previousClient)).serverPid, originalHost);
   assert.equal(upgraded.schemaVersion, initial.schemaVersion + 1);
   assert.equal(
     dbValue('SELECT name FROM schema_migrations WHERE version = ?', upgraded.schemaVersion),
@@ -377,6 +389,13 @@ try {
   previousClient = undefined;
   concurrentClient = await connect(distribution, { HF_HUB_OFFLINE: '1' });
   assert.equal(concurrentClient.getServerVersion()?.version, upgrade.pack.version);
+  assert.equal((await details(concurrentClient)).serverPid, upgradedHost);
+  if (models) {
+    const current = await details(client);
+    assert.ok(current.modelWorkerPid);
+    assert.equal(current.modelWorkerStarts, 1);
+    assert.equal((await details(concurrentClient)).modelWorkerPid, current.modelWorkerPid);
+  }
   for (const session of [client, concurrentClient]) {
     const status = await call('memory_status', {}, session);
     assert.equal(status.schemaVersion, upgraded.schemaVersion);
@@ -384,6 +403,27 @@ try {
   }
   assert.equal(dbValue('PRAGMA integrity_check'), 'ok');
   assert.equal(dbValue('PRAGMA foreign_key_check'), undefined);
+  if (models) {
+    // A returning installation has no setup or indexing work to start Python.
+    await concurrentClient.close();
+    concurrentClient = undefined;
+    await client.close();
+    client = await connect(distribution, { HF_HUB_OFFLINE: '1' });
+    await waitForIndexed(3);
+    const idle = await details(client);
+    assert.notEqual(idle.serverPid, upgradedHost);
+    assert.equal(idle.modelWorkerStarts, 1);
+    assert.ok(idle.modelLauncherPid);
+    const { modelHealth } = await call('memory_status', { probeModels: true });
+    assert.equal(modelHealth.embedding_loaded, false);
+    assert.equal(modelHealth.reranker_loaded, false);
+    const search = await call('memory_search', { query: 'lighthouse radio', mode: 'quality' });
+    assert.equal(search.results[0]?.id, id);
+    assert.ok(!search.degraded, search.degradationReason);
+    const active = await details(client);
+    assert.equal(active.modelWorkerPid, modelHealth.pid);
+    assert.equal(active.modelWorkerStarts, 1);
+  }
   if (process.env.SIMPLE_MEMORY_PACKAGE_OUTPUT) {
     await copyFile(tarball, process.env.SIMPLE_MEMORY_PACKAGE_OUTPUT);
   }

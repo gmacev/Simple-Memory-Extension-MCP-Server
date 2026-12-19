@@ -466,6 +466,7 @@ export const toolOutputSchemas = {
         merges: mergeStatusOutputSchema.optional(),
         modelsEnabled: z.boolean(),
         modelRuntime: z.enum(['preparing', 'ready', 'failed']).optional(),
+        serverPid: z.number().int().positive().optional(),
         modelLauncherPid: z.number().int().nullable().optional(),
         modelWorkerPid: z.number().int().nullable().optional(),
         modelWorkerStarts: z.number().int().nonnegative().optional(),

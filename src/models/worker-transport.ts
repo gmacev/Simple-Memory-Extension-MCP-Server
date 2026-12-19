@@ -67,7 +67,7 @@ export class ModelWorkerTransport implements InferenceWorkerTransport {
     this.actualWorkerPid = pid;
   }
 
-  private ensureStarted(): ChildProcessWithoutNullStreams {
+  public ensureStarted(): ChildProcessWithoutNullStreams {
     if (!this.config.modelsEnabled) {
       throw new ModelWorkerFailureError(
         'Model inference is disabled by SIMPLE_MEMORY_MODELS=disabled',
@@ -116,9 +116,10 @@ export class ModelWorkerTransport implements InferenceWorkerTransport {
     child.stdin.on('error', (error) => {
       this.logger.warn('Model worker stdin failed', { error: error.message });
     });
-    child.once('error', (error) => this.handleExit(error));
+    child.once('error', (error) => this.handleExit(child, error));
     child.once('exit', (code, signal) => {
       this.handleExit(
+        child,
         new ModelWorkerFailureError(
           `Model worker exited code=${String(code)} signal=${String(signal)}`,
         ),
@@ -152,8 +153,8 @@ export class ModelWorkerTransport implements InferenceWorkerTransport {
     );
   }
 
-  private handleExit(error: Error): void {
-    if (!this.process) return;
+  private handleExit(child: ChildProcessWithoutNullStreams, error: Error): void {
+    if (this.process !== child) return;
     const expected = this.stopping;
     this.stopping = false;
     this.lines?.close();
@@ -238,6 +239,12 @@ export class ModelWorkerTransport implements InferenceWorkerTransport {
       return;
     }
     this.stopping = true;
+    // A preload with no requests may still be importing and cannot read shutdown yet.
+    if (this.requestCounter === 0) {
+      child.kill();
+      await this.waitForExit(child);
+      return;
+    }
     try {
       await this.dispatch('shutdown');
       await this.waitForExit(child);

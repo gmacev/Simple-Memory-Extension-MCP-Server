@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { spawn } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync } from 'node:fs';
+import { rm } from 'node:fs/promises';
 import net from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -398,6 +399,6 @@ let outcome;
 try {
   outcome = await run();
 } finally {
-  rmSync(dataRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 250 });
+  await rm(dataRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 250 });
 }
 process.stdout.write(`${JSON.stringify(outcome, null, 2)}\n`);

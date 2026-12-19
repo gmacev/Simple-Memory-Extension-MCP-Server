@@ -677,7 +677,7 @@ export class MemoryStore {
       this.database
         .prepare('UPDATE spaces SET deleted_at = ? WHERE id = ? AND deleted_at IS NULL')
         .run(now(), spaceId);
-      this.refreshCurrentVectorsForSpace(spaceId);
+      this.updateCurrentVectorState('space', spaceId);
     });
     return this.spaceFromRow(this.requireRow('SELECT * FROM spaces WHERE id = ?', spaceId));
   }
@@ -690,60 +690,32 @@ export class MemoryStore {
       this.database
         .prepare('UPDATE spaces SET deleted_at = NULL WHERE id = ? AND deleted_at IS NOT NULL')
         .run(spaceId);
-      this.refreshCurrentVectorsForSpace(spaceId);
+      this.updateCurrentVectorState('space', spaceId);
     });
     return this.spaceFromRow(this.requireRow('SELECT * FROM spaces WHERE id = ?', spaceId));
   }
 
-  private refreshCurrentVectorsForSpace(spaceId: string): void {
+  // Read both visibility fields inside the caller's transaction. Keyed vec0
+  // updates leave historical vectors intact and ignore not-yet-indexed segments.
+  private updateCurrentVectorState(scope: 'memory' | 'space', id: string): void {
     if (!this.vectorAvailable) return;
-    this.refreshCurrentVectors('memory.space_id = ?', spaceId);
-  }
-
-  private refreshCurrentVectorsForMemory(memoryId: string): void {
-    if (!this.vectorAvailable) return;
-    this.refreshCurrentVectors('memory.id = ?', memoryId);
-  }
-
-  private refreshCurrentVectors(
-    where: 'memory.id = ?' | 'memory.space_id = ?',
-    value: string,
-  ): void {
-    const deleteColumn = where === 'memory.id = ?' ? 'memory_id' : 'space_id';
-    this.database
-      .prepare(`DELETE FROM memory_current_vectors WHERE ${deleteColumn} = ?`)
-      .run(value);
-    this.database
-      .prepare(
-        `INSERT INTO memory_current_vectors(
-             segment_id, embedding, model_profile_id, memory_id, space_id,
-             memory_state, space_state, kind, confidence, salience,
-             valid_from, valid_to, expires_at, recorded_at
-           )
-           SELECT vector.segment_id,
-                  vector.embedding,
-                  vector.model_profile_id,
-                  memory.id,
-                  memory.space_id,
-                  memory.state,
-                  CASE WHEN space.deleted_at IS NULL THEN 'active' ELSE 'deleted' END,
-                  COALESCE(revision.kind, ''),
-                  CAST(COALESCE(revision.confidence, -1) AS REAL),
-                  CAST(COALESCE(revision.salience, -1) AS REAL),
-                  COALESCE(revision.valid_from, ''),
-                  COALESCE(revision.valid_to, ?),
-                  COALESCE(revision.expires_at, ?),
-                  revision.recorded_at
-           FROM memory_vectors vector
-           JOIN memory_segments segment ON segment.id = vector.segment_id
-           JOIN memories memory
-             ON memory.id = segment.memory_id
-            AND memory.current_revision_id = segment.revision_id
-           JOIN memory_revisions revision ON revision.id = segment.revision_id
-           JOIN spaces space ON space.id = memory.space_id
-           WHERE ${where}`,
-      )
-      .run(VECTOR_UNBOUNDED_FUTURE, VECTOR_UNBOUNDED_FUTURE, value);
+    const filter = scope === 'memory' ? 'm.id' : 'm.space_id';
+    const segments = this.prepare(
+      `SELECT s.id, m.state, p.deleted_at FROM memories m
+       JOIN spaces p ON p.id = m.space_id
+       JOIN memory_segments s ON s.revision_id = m.current_revision_id
+       WHERE ${filter} = ?`,
+    );
+    const update = this.prepare(
+      'UPDATE memory_current_vectors SET memory_state = ?, space_state = ? WHERE segment_id = ?',
+    );
+    for (const segment of segments.iterate(id)) {
+      update.run(
+        String(segment.state),
+        segment.deleted_at === null ? 'active' : 'deleted',
+        String(segment.id),
+      );
+    }
   }
 
   private assertSpace(spaceId: string): void {
@@ -1866,7 +1838,7 @@ export class MemoryStore {
            FROM memory_state_events WHERE memory_id = ?`,
         )
         .run(randomUUID(), memoryId, state, timestamp, memoryId);
-      this.refreshCurrentVectorsForMemory(memoryId);
+      this.updateCurrentVectorState('memory', memoryId);
     });
     return this.getMemory(memoryId);
   }
@@ -2960,6 +2932,7 @@ export class MemoryStore {
           }
           insertStateEvent.run(randomUUID(), duplicate.memoryId, timestamp, duplicate.memoryId);
         }
+        this.updateCurrentVectorState('memory', duplicate.memoryId);
       }
       for (const sourceMemoryId of inheritedSourceIds) {
         insertRedirect.run(
@@ -2970,9 +2943,6 @@ export class MemoryStore {
           0,
           timestamp,
         );
-      }
-      for (const duplicate of duplicates) {
-        this.refreshCurrentVectorsForMemory(duplicate.memoryId);
       }
       return operationId;
     });

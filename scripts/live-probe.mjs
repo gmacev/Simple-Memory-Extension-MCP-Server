@@ -239,6 +239,7 @@ async function run() {
   assert(listedSpace?.createdAt === undefined, 'space list should omit creation timestamps');
 
   const lease = await call(client, 'memory_create', {
+    waitForIndex: true,
     spaceId: 'live-probe',
     title: 'Warehouse lease renewal',
     kind: 'agreement',
@@ -1106,6 +1107,7 @@ async function run() {
   );
 
   const disposable = await call(client, 'memory_create', {
+    waitForIndex: true,
     spaceId: 'live-probe',
     title: 'Disposable memory',
     kind: 'test-draft',

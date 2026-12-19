@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { setTimeout as sleep } from 'node:timers/promises';
 import type { AppConfig } from '../config.js';
 import type { MemoryRecord, SegmentRecord } from '../domain/types.js';
 import type { Logger } from '../logger.js';
@@ -85,6 +86,30 @@ export class Indexer {
     return working;
   }
 
+  private segments(record: MemoryRecord): SegmentRecord[] {
+    return createSegments({
+      memoryId: record.id,
+      revisionId: record.revision.id,
+      spaceId: record.spaceId,
+      title: record.revision.title,
+      kind: record.revision.kind,
+      content: record.revision.content,
+      tags: record.revision.tags,
+      metadata: record.revision.metadata,
+      sources: record.revision.sources,
+    });
+  }
+
+  public indexLexical(record: MemoryRecord): void {
+    this.store.indexSegments(
+      record.revision.id,
+      this.segments(record),
+      record.revision.title,
+      record.revision.tags,
+      { preserveExisting: true },
+    );
+  }
+
   public async indexRevision(
     revisionId: string,
     alreadyClaimed = false,
@@ -101,22 +126,24 @@ export class Indexer {
       this.store.deferIndexJob(revisionId);
       return this.store.revisionForIndex(revisionId);
     }
-    if (!alreadyClaimed && !deferModels) this.store.markRevisionIndexRunning(revisionId);
+    if (
+      !alreadyClaimed &&
+      !deferModels &&
+      !this.store.markRevisionIndexRunning(revisionId) &&
+      preparedRecord?.indexStatus === 'pending'
+    ) {
+      // Another server or an idempotent retry may already own the job.
+      const deadline = Date.now() + this.config.inferenceQueueTimeoutMs;
+      while (this.store.hasRunningIndexJob(revisionId) && Date.now() < deadline) {
+        await sleep(25);
+      }
+      return this.store.revisionForIndex(revisionId);
+    }
     const record = preparedRecord ?? this.store.revisionForIndex(revisionId);
     const requiresSemanticIndex = claimedJob?.embeddingGenerationId != null;
     let segments = requiresSemanticIndex ? this.store.segmentsForRevision(revisionId) : [];
     if (segments.length === 0) {
-      segments = createSegments({
-        memoryId: record.id,
-        revisionId: record.revision.id,
-        spaceId: record.spaceId,
-        title: record.revision.title,
-        kind: record.revision.kind,
-        content: record.revision.content,
-        tags: record.revision.tags,
-        metadata: record.revision.metadata,
-        sources: record.revision.sources,
-      });
+      segments = this.segments(record);
       if (!deferModels) {
         try {
           segments = await this.exactTokenize(segments);
@@ -130,6 +157,7 @@ export class Indexer {
       }
       this.store.indexSegments(revisionId, segments, record.revision.title, record.revision.tags, {
         preserveExisting: deferModels,
+        reuseLexical: !!claimedJob && !requiresSemanticIndex,
         requireActiveProfile: this.modelRuntime !== null,
       });
     }

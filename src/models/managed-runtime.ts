@@ -16,7 +16,7 @@ export interface ModelReadiness {
 
 type StartupService = Pick<
   MemoryService,
-  'warmModels' | 'upgradeEmbeddingIndex' | 'hasPendingIndexWork' | 'reindexPending'
+  'warmModels' | 'upgradeEmbeddingIndex' | 'runIndexWorker'
 >;
 
 export class ManagedModelRuntime implements ModelReadiness {
@@ -98,15 +98,7 @@ export class ManagedModelRuntime implements ModelReadiness {
     try {
       await this.initialize(service, signal);
       this.state = 'ready';
-      while (!signal.aborted) {
-        try {
-          if (service.hasPendingIndexWork()) await service.reindexPending(undefined, signal);
-        } catch (error) {
-          if (signal.aborted) return;
-          this.logger.warn('Pending indexing will retry', { error: String(error) });
-        }
-        await timers.setTimeout(5_000, undefined, { signal, ref: false });
-      }
+      await service.runIndexWorker(signal);
     } catch (error) {
       if (signal.aborted) return;
       this.state = 'failed';

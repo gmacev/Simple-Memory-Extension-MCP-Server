@@ -38,10 +38,10 @@ test('provision and warm-up failures remain retryable until indexing is ready', 
         upgrades++;
         assert.throws(() => runtime.requireReady(), /preparing/u);
       },
-      hasPendingIndexWork: () => true,
-      async reindexPending() {
+      async runIndexWorker(signal) {
+        assert.equal(signal, controller.signal);
+        runtime.requireReady();
         drains++;
-        throw new Error('retryable indexing error');
       },
     },
     controller.signal,

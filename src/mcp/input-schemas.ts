@@ -76,10 +76,12 @@ export const toolInputSchemas = {
   space_delete: compileSchema(z.object({ spaceId: z.string().min(1).max(200) })),
   space_restore: compileSchema(z.object({ spaceId: z.string().min(1).max(200) })),
   memory_create: memoryInputSchema.extend({
+    waitForIndex: z.boolean().optional(),
     logicalKey: logicalKeySchema.optional(),
     actorId: actorIdSchema.optional(),
   }),
   memory_revise: memoryInputSchema.extend({
+    waitForIndex: z.boolean().optional(),
     memoryId: z.string().uuid(),
     expectedRevisionId: z.string().uuid(),
     actorId: actorIdSchema.optional(),

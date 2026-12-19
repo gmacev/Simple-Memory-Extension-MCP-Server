@@ -617,12 +617,12 @@ export function buildMcpServer(
     {
       title: 'Create memory',
       description:
-        'Store a new memory. A logicalKey is unique and immutable within its space. Reuse idempotencyKey for retries.',
+        'Store a new memory. A logicalKey is unique and immutable within its space. Reuse idempotencyKey for retries. Semantic indexing runs in the background unless waitForIndex is true.',
       inputSchema: toolInputSchemas.memory_create,
       outputSchema: toolOutputSchemas.memory_create,
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
     },
-    async ({ logicalKey, actorId, ...args }) => {
+    async ({ logicalKey, actorId, waitForIndex, ...args }) => {
       const revisionInput = toMemoryInput(args);
       requireActiveSpace(context, revisionInput.spaceId ?? 'default', 'write');
       const input: MemoryCreateInput = logicalKey
@@ -632,6 +632,7 @@ export function buildMcpServer(
         const memory = await service.createMemory(
           input,
           authorization.actor(context, actorId) ?? null,
+          waitForIndex,
         );
         return result(mutationAcknowledgement(memory), [memoryResourceUri(memory)]);
       } catch (error) {
@@ -651,18 +652,19 @@ export function buildMcpServer(
     {
       title: 'Revise memory',
       description:
-        'Replace a memory with a complete new revision. Pass expectedRevisionId to prevent stale writes. Omitted revision fields are cleared.',
+        'Replace a memory with a complete new revision. Pass expectedRevisionId to prevent stale writes. Omitted revision fields are cleared. Semantic indexing runs in the background unless waitForIndex is true.',
       inputSchema: toolInputSchemas.memory_revise,
       outputSchema: toolOutputSchemas.memory_revise,
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
     },
-    async ({ memoryId, expectedRevisionId, actorId, ...args }) => {
+    async ({ memoryId, expectedRevisionId, actorId, waitForIndex, ...args }) => {
       requireMemory(context, memoryId, 'write');
       const memory = await service.reviseMemory(
         memoryId,
         toMemoryInput(args),
         expectedRevisionId,
         authorization.actor(context, actorId) ?? null,
+        waitForIndex,
       );
       return result(mutationAcknowledgement(memory), [memoryResourceUri(memory)]);
     },

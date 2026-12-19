@@ -18,6 +18,7 @@ const checks = [
   [process.execPath, ['scripts/lexical-recall-probe.mjs']],
   [process.execPath, ['scripts/vector-metadata-probe.mjs']],
   [process.execPath, ['scripts/queue-probe.mjs']],
+  [process.execPath, ['scripts/background-index-probe.mjs']],
   [process.execPath, ['scripts/startup-index-drain-probe.mjs']],
   [process.execPath, ['scripts/embedding-generation-probe.mjs']],
   [process.execPath, ['scripts/embedding-upgrade-probe.mjs']],

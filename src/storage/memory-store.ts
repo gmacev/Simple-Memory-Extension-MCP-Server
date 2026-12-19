@@ -386,12 +386,7 @@ export class MemoryStore {
       });
     }
     this.migrations = applyMigrations(this.database, config.databasePath, this.logger);
-    this.database
-      .prepare(
-        `UPDATE index_jobs SET status = 'pending', updated_at = ?
-         WHERE status = 'running' AND julianday(updated_at) < julianday('now', '-15 minutes')`,
-      )
-      .run(now());
+    this.recoverExpiredIndexJobs();
     this.ensureDefaultSpace();
     let vectorAvailable = false;
     if (vectorExtensionLoaded) {
@@ -933,6 +928,15 @@ export class MemoryStore {
         }
         throw new Error('Revision conflict during update');
       }
+      // Retire the old head atomically. Historical vectors remain searchable by time.
+      if (this.vectorAvailable) {
+        const remove = this.prepare('DELETE FROM memory_current_vectors WHERE segment_id = ?');
+        for (const row of this.allRows(
+          'SELECT id FROM memory_segments WHERE revision_id = ?',
+          expectedRevisionId,
+        ))
+          remove.run(String(row.id));
+      }
       this.insertRevision({
         id: revisionId,
         memoryId,
@@ -1472,6 +1476,28 @@ export class MemoryStore {
     return this.memoryFromRows(memory, revision, state, options.atTime);
   }
 
+  // Reranking can outlive the lexical pass. Check both job state and the
+  // selected text before returning a reference to a possibly re-split segment.
+  public isStablePassage(segment: RankedSegment): boolean {
+    return !!this.getRow(
+      `SELECT 1 FROM memory_segments WHERE id = ? AND revision_id = ? AND path = ? AND text = ?
+       AND NOT EXISTS (SELECT 1 FROM index_jobs WHERE revision_id = ?
+         AND status IN ('pending','running') AND embedding_generation_id IS NULL)`,
+      segment.segmentId,
+      segment.revisionId,
+      segment.path,
+      segment.text,
+      segment.revisionId,
+    );
+  }
+
+  public hasRunningIndexJob(revisionId: string): boolean {
+    return !!this.getRow(
+      "SELECT 1 FROM index_jobs WHERE revision_id = ? AND status = 'running' AND embedding_generation_id IS NULL",
+      revisionId,
+    );
+  }
+
   public readIndexedPassage(
     memoryId: string,
     revisionId: string,
@@ -1905,33 +1931,57 @@ export class MemoryStore {
     segments: SegmentRecord[],
     title: string | null,
     tags: string[],
-    options: { preserveExisting?: boolean; requireActiveProfile?: boolean } = {},
+    options: {
+      reuseLexical?: boolean;
+      preserveExisting?: boolean;
+      requireActiveProfile?: boolean;
+    } = {},
   ): void {
     transaction(this.database, () => {
       const preserveExisting =
         options.preserveExisting ||
         (options.requireActiveProfile && !this.acceptsEmbeddingProfile());
-      if (
-        preserveExisting &&
-        this.getRow('SELECT 1 FROM memory_segments WHERE revision_id = ? LIMIT 1', revisionId)
-      )
-        return;
-      if (this.vectorAvailable) {
-        const priorSegmentIds = this.allRows(
-          'SELECT id FROM memory_segments WHERE revision_id = ?',
-          revisionId,
-        ).map((row) => String(row.id));
-        const removeVector = this.prepare('DELETE FROM memory_vectors WHERE segment_id = ?');
-        const removeCurrentVector = this.prepare(
-          'DELETE FROM memory_current_vectors WHERE segment_id = ?',
-        );
-        for (const segmentId of priorSegmentIds) {
-          removeVector.run(segmentId);
-          removeCurrentVector.run(segmentId);
+      const prior = this.allRows(
+        'SELECT id, path, content_hash, token_count FROM memory_segments WHERE revision_id = ? ORDER BY ordinal',
+        revisionId,
+      );
+      if (prior.length > 0) {
+        if (preserveExisting) return;
+        // Exact tokenization usually changes only the estimates from the lexical pass.
+        if (
+          options.reuseLexical &&
+          prior.length === segments.length &&
+          !this.getRow(
+            "SELECT 1 FROM index_jobs WHERE revision_id = ? AND status IN ('complete','failed') LIMIT 1",
+            revisionId,
+          ) &&
+          segments.every(
+            (segment, i) =>
+              segment.id === prior[i]?.id &&
+              segment.path === prior[i]?.path &&
+              segment.contentHash === prior[i]?.content_hash,
+          )
+        ) {
+          const update = this.prepare('UPDATE memory_segments SET token_count = ? WHERE id = ?');
+          for (const [i, segment] of segments.entries()) {
+            if (segment.tokenCount !== prior[i]?.token_count)
+              update.run(segment.tokenCount, segment.id);
+          }
+          return;
         }
+        if (this.vectorAvailable) {
+          const removeVector = this.prepare('DELETE FROM memory_vectors WHERE segment_id = ?');
+          const removeCurrentVector = this.prepare(
+            'DELETE FROM memory_current_vectors WHERE segment_id = ?',
+          );
+          for (const row of prior) {
+            removeVector.run(String(row.id));
+            removeCurrentVector.run(String(row.id));
+          }
+        }
+        this.prepare('DELETE FROM memory_fts WHERE revision_id = ?').run(revisionId);
+        this.prepare('DELETE FROM memory_segments WHERE revision_id = ?').run(revisionId);
       }
-      this.prepare('DELETE FROM memory_fts WHERE revision_id = ?').run(revisionId);
-      this.prepare('DELETE FROM memory_segments WHERE revision_id = ?').run(revisionId);
       const insertSegment = this.prepare(
         `INSERT INTO memory_segments(
           id, memory_id, revision_id, space_id, ordinal, path, text, token_count, content_hash
@@ -2171,11 +2221,6 @@ export class MemoryStore {
         firstSegment.revisionId,
       );
       const isCurrentRevision = String(current.current_revision_id) === firstSegment.revisionId;
-      if (isCurrentRevision) {
-        this.database
-          .prepare('DELETE FROM memory_current_vectors WHERE memory_id = ?')
-          .run(String(current.memory_id));
-      }
       for (let index = 0; index < segments.length; index += 1) {
         const segment = segments[index];
         const vector = vectors[index];
@@ -2229,6 +2274,21 @@ export class MemoryStore {
     return this.config.modelsEnabled && this.vectorAvailable;
   }
 
+  public recoverExpiredIndexJobs(): void {
+    if (
+      !this.getRow(
+        "SELECT 1 FROM index_jobs WHERE status = 'running' AND julianday(updated_at) < julianday('now', '-15 minutes') LIMIT 1",
+      )
+    )
+      return;
+    this.database
+      .prepare(
+        `UPDATE index_jobs SET status = 'pending', updated_at = ?
+         WHERE status = 'running' AND julianday(updated_at) < julianday('now', '-15 minutes')`,
+      )
+      .run(now());
+  }
+
   public hasPendingOrdinaryIndexJobs(): boolean {
     return Boolean(
       this.getRow(
@@ -2238,14 +2298,16 @@ export class MemoryStore {
     );
   }
 
-  public markRevisionIndexRunning(revisionId: string): void {
-    this.database
-      .prepare(
-        `UPDATE index_jobs
+  public markRevisionIndexRunning(revisionId: string): boolean {
+    return (
+      this.database
+        .prepare(
+          `UPDATE index_jobs
          SET status = 'running', attempts = attempts + 1, error = NULL, updated_at = ?
-         WHERE revision_id = ? AND status = 'pending'`,
-      )
-      .run(now(), revisionId);
+         WHERE revision_id = ? AND status = 'pending' AND embedding_generation_id IS NULL`,
+        )
+        .run(now(), revisionId).changes === 1
+    );
   }
 
   public failClaimedIndexJob(jobId: string, error: string): void {

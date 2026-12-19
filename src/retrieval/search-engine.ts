@@ -546,7 +546,11 @@ export class SearchEngine {
       memory: candidate.record,
       excerpt: phrase ? candidate.excerpt.slice(0, EXCERPT_LIMIT) : contextualExcerpt(candidate),
       segmentPath: candidate.path,
-      ...(options.includeMatch && !phrase && candidate.indexedSegment && !candidate.temporalPassage
+      ...(options.includeMatch &&
+      !phrase &&
+      candidate.indexedSegment &&
+      !candidate.temporalPassage &&
+      this.store.isStablePassage(candidate.indexedSegment)
         ? {
             passageRef: passageRef(
               candidate.indexedSegment.segmentId,

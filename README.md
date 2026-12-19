@@ -187,6 +187,12 @@ HTTP deployments expose `/healthz` and `/readyz`. Run `npm run verify` to check 
 | `memory_feedback_list` | Read compact or detailed feedback history. |
 | `memory_status` | Inspect storage, indexing, and model health. |
 
+### When a write becomes searchable
+
+By default, `memory_create` and `memory_revise` save the revision and its indexing job, then make the text available for direct reads and lexical search before returning. An acknowledgement with `indexStatus: "pending"` means semantic indexing is still in progress. The previous revision drops out of current search immediately. Historical queries can still find it. Matched passage references may be omitted until tokenization finishes.
+
+If your next step depends on semantic search, pass `waitForIndex: true` and check for `indexStatus: "ready"`. During model preparation the result can still be `pending`. Disabled or unavailable models can yield `lexical-only`, and an indexing failure can yield `failed`. A saved revision does not need to be written again. Pending jobs resume on restart, and abandoned running jobs become eligible for recovery after 15 minutes.
+
 ## Environment variables
 
 Local installations can use the defaults.

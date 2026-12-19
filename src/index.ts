@@ -35,15 +35,17 @@ async function main(): Promise<void> {
   const startPendingIndexDrain = (): void => {
     pendingIndexDrain = modelRuntime
       ? modelRuntime.run(service, startup.signal)
-      : service
-          .reindexPending(startupIndexCutoff)
-          .then((recovered) => {
-            if (recovered.indexed || recovered.failed)
-              logger.info('Finished recovered indexing work', recovered);
-          })
-          .catch((error: unknown) =>
-            logger.warn('Indexing remains pending', { error: String(error) }),
-          );
+      : config.modelsEnabled
+        ? service.runIndexWorker(startup.signal)
+        : service
+            .reindexPending(startupIndexCutoff)
+            .then((recovered) => {
+              if (recovered.indexed || recovered.failed)
+                logger.info('Finished recovered indexing work', recovered);
+            })
+            .catch((error: unknown) =>
+              logger.warn('Indexing remains pending', { error: String(error) }),
+            );
   };
   let closing = false;
   const close = async (): Promise<void> => {
@@ -52,7 +54,7 @@ async function main(): Promise<void> {
     startup.abort();
     try {
       await closeTransport();
-      if (modelRuntime) await service.stopModels();
+      if (config.modelsEnabled) await service.stopModels();
       await pendingIndexDrain;
     } finally {
       try {

@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import timers from 'node:timers/promises';
 import * as z from 'zod/v4';
 import type { AppConfig } from '../config.js';
 import type {
@@ -127,21 +128,60 @@ export class MemoryService {
     return this.store.linkSpaceIds(linkId);
   }
 
+  private readonly shutdown = new AbortController();
+  private worker?: Promise<void>;
+  private wake = new AbortController();
+
+  public runIndexWorker(signal?: AbortSignal): Promise<void> {
+    this.worker ??= this.drainLoop(
+      signal ? AbortSignal.any([signal, this.shutdown.signal]) : this.shutdown.signal,
+    );
+    return this.worker;
+  }
+
+  private async drainLoop(signal: AbortSignal): Promise<void> {
+    let startup = true;
+    while (!signal.aborted) {
+      // Reset before draining so writes made during a drain also skip the next sleep.
+      this.wake = new AbortController();
+      try {
+        this.store.recoverExpiredIndexJobs();
+        // Startup also resumes an interrupted embedding generation with no ordinary jobs.
+        if (startup || this.hasPendingIndexWork()) await this.reindexPending(undefined, signal);
+        startup = false;
+      } catch (error) {
+        if (signal.aborted) return;
+        this.logger.warn('Pending indexing will retry', { error: String(error) });
+      }
+      const wake = this.wake.signal;
+      if (wake.aborted) continue;
+      try {
+        await timers.setTimeout(5_000, undefined, {
+          signal: AbortSignal.any([signal, wake]),
+          ref: false,
+        });
+      } catch (error) {
+        if (!signal.aborted && !wake.aborted) throw error;
+      }
+    }
+  }
+
+  private scheduleIndexing(): void {
+    this.wake.abort();
+    // Managed servers start the worker after preparing the embedding generation.
+    if (!this.modelRuntime && !this.worker) {
+      setImmediate(() => {
+        if (!this.shutdown.signal.aborted) void this.runIndexWorker();
+      });
+    }
+  }
+
   public async createMemory(
     input: MemoryCreateInput,
     actor: string | null = null,
+    waitForIndex = false,
   ): Promise<MemoryRecord> {
-    const created = this.store.createMemory(input, actor);
-    try {
-      return await this.indexer.indexRevision(created.revision.id, false, created);
-    } catch (error) {
-      this.logger.error('Memory was stored but indexing failed', {
-        memoryId: created.id,
-        error: String(error),
-      });
-      this.store.markIndexStatus(created.revision.id, 'failed', String(error));
-      return this.store.getMemory(created.id);
-    }
+    return this.indexWrite(this.store.createMemory(input, actor), waitForIndex);
   }
 
   public async reviseMemory(
@@ -149,17 +189,30 @@ export class MemoryService {
     input: MemoryInput,
     expectedRevisionId: string,
     actor: string | null = null,
+    waitForIndex = false,
   ): Promise<MemoryRecord> {
-    const revised = this.store.reviseMemory(memoryId, input, expectedRevisionId, actor);
+    return this.indexWrite(
+      this.store.reviseMemory(memoryId, input, expectedRevisionId, actor),
+      waitForIndex,
+    );
+  }
+
+  private async indexWrite(record: MemoryRecord, waitForIndex: boolean): Promise<MemoryRecord> {
+    if (record.indexStatus !== 'pending') return record;
     try {
-      return await this.indexer.indexRevision(revised.revision.id, false, revised);
+      if (!waitForIndex && this.config.modelsEnabled && this.store.vectorAvailable) {
+        this.indexer.indexLexical(record);
+        this.scheduleIndexing();
+        return record;
+      }
+      return await this.indexer.indexRevision(record.revision.id, false, record);
     } catch (error) {
       this.logger.error('Revision was stored but indexing failed', {
-        memoryId,
+        memoryId: record.id,
         error: String(error),
       });
-      this.store.markIndexStatus(revised.revision.id, 'failed', String(error));
-      return this.store.getMemory(memoryId);
+      this.store.markIndexStatus(record.revision.id, 'failed', String(error));
+      return this.store.revisionForIndex(record.revision.id);
     }
   }
 
@@ -462,7 +515,10 @@ export class MemoryService {
   }
 
   public hasPendingIndexWork(): boolean {
-    return this.store.acceptsEmbeddingProfile() && this.store.hasPendingOrdinaryIndexJobs();
+    return (
+      (!this.modelRuntime || this.store.acceptsEmbeddingProfile()) &&
+      this.store.hasPendingOrdinaryIndexJobs()
+    );
   }
 
   public async readiness(): Promise<ReturnType<MemoryStore['readiness']>> {
@@ -617,10 +673,12 @@ export class MemoryService {
 
   public async close(): Promise<void> {
     await this.stopModels();
+    await this.worker;
     this.store.close();
   }
 
   public stopModels(): Promise<void> {
+    this.shutdown.abort();
     return this.models.stop();
   }
 }

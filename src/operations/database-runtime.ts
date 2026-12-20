@@ -1,6 +1,8 @@
 import { randomUUID } from 'node:crypto';
+import { realpathSync, statSync } from 'node:fs';
 import { mkdir, open, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { gt } from 'semver';
 import { withProcessLock } from './process-lock.js';
 
@@ -9,7 +11,13 @@ export interface DatabaseRuntimeLease {
 }
 
 function runtimeDirectory(databasePath: string): string {
-  return `${path.resolve(databasePath)}.runtime`;
+  // File symlinks share SQLite rows and must also share the same leases.
+  try {
+    return `${realpathSync.native(databasePath)}.runtime`;
+  } catch (error) {
+    if (!(error instanceof Error && 'code' in error && error.code === 'ENOENT')) throw error;
+    return `${path.resolve(databasePath)}.runtime`;
+  }
 }
 
 function embeddingReleaseMarker(databasePath: string): string {
@@ -73,7 +81,8 @@ function processExists(pid: number): boolean {
     process.kill(pid, 0);
     return true;
   } catch (error) {
-    return error instanceof Error && 'code' in error && error.code === 'EPERM';
+    // Lack of permission (or an unexpected OS error) is not evidence of death.
+    return !(error instanceof Error && 'code' in error && error.code === 'ESRCH');
   }
 }
 
@@ -92,62 +101,115 @@ async function liveRestoreLock(file: string): Promise<boolean> {
   }
 }
 
+const serverMarker = /^server-([1-9]\d*)-[a-f0-9-]{36}(-v2)?\.json$/;
+
+function leaseLockPath(marker: string): string {
+  return path.join(path.dirname(marker), `lease-${path.basename(marker, '.json')}.sqlite`);
+}
+
+// Keep the JSON marker for older restore clients. An exclusive lock on a
+// separate file identifies this specific lifetime even when a PID is reused.
+function leaseEnded(marker: string): boolean {
+  let probe: DatabaseSync | undefined;
+  try {
+    const filename = leaseLockPath(marker);
+    statSync(filename);
+    probe = new DatabaseSync(filename, { readOnly: true });
+    probe.exec('PRAGMA schema_version');
+    return true;
+  } catch (error) {
+    // Busy, permission denied and ambiguous failures are not evidence of death.
+    return error instanceof Error && 'code' in error && error.code === 'ENOENT';
+  } finally {
+    probe?.close();
+  }
+}
+
+export function serverLeaseEnded(databasePath: string, owner: string): boolean {
+  return (
+    Boolean(serverMarker.exec(owner)?.[2]) &&
+    leaseEnded(path.join(runtimeDirectory(databasePath), owner))
+  );
+}
+
+async function removeLease(marker: string): Promise<void> {
+  await rm(leaseLockPath(marker), { force: true });
+  await rm(marker, { force: true });
+}
+
 async function activeServerPids(directory: string): Promise<number[]> {
   const entries = await readdir(directory).catch((error: unknown) => {
     if (error instanceof Error && 'code' in error && error.code === 'ENOENT') return [];
     throw error;
   });
   const active: number[] = [];
+  const files = new Set(entries);
   for (const entry of entries) {
-    if (!entry.startsWith('server-') || !entry.endsWith('.json')) continue;
-    const marker = path.join(directory, entry);
-    try {
-      const parsed = JSON.parse(await readFile(marker, 'utf8')) as { pid?: unknown };
-      const pid = typeof parsed.pid === 'number' ? parsed.pid : Number.NaN;
-      if (Number.isSafeInteger(pid) && pid > 0 && processExists(pid)) {
-        active.push(pid);
-      } else {
-        await rm(marker, { force: true });
+    // A crash before publishing the marker may leave only the lock file.
+    // Never unlink a file between its creation and BEGIN EXCLUSIVE.
+    if (entry.startsWith('lease-') && entry.endsWith('.sqlite')) {
+      const owner = `${entry.slice('lease-'.length, -'.sqlite'.length)}.json`;
+      const match = serverMarker.exec(owner);
+      if (
+        match?.[2] &&
+        !files.has(owner) &&
+        !processExists(Number(match[1])) &&
+        leaseEnded(path.join(directory, owner))
+      ) {
+        await rm(path.join(directory, entry), { force: true });
       }
-    } catch {
-      await rm(marker, { force: true });
+      continue;
     }
+    // The filename is valid from open('wx') onward, even while an older
+    // server is still writing its JSON. Never delete a partially written live lease.
+    const match = serverMarker.exec(entry);
+    if (!match) continue;
+    const pid = Number(match[1]);
+    const marker = path.join(directory, entry);
+    if (match[2] ? !leaseEnded(marker) : processExists(pid)) active.push(pid);
+    else await removeLease(marker);
   }
   return [...new Set(active)].sort((left, right) => left - right);
 }
 
 export async function acquireDatabaseServerLease(
   databasePath: string,
-): Promise<DatabaseRuntimeLease> {
+): Promise<DatabaseRuntimeLease & { owner: string }> {
   const directory = runtimeDirectory(databasePath);
   const restoreLock = path.join(directory, 'restore.lock');
   await mkdir(directory, { recursive: true });
   if (await liveRestoreLock(restoreLock)) {
     throw new Error('Database restore is in progress; Simple Memory cannot start');
   }
-  const marker = path.join(directory, `server-${String(process.pid)}-${randomUUID()}.json`);
-  const handle = await open(marker, 'wx');
+  await activeServerPids(directory);
+  const owner = `server-${String(process.pid)}-${randomUUID()}-v2.json`;
+  const marker = path.join(directory, owner);
+  const lock = new DatabaseSync(leaseLockPath(marker));
   try {
-    await handle.writeFile(
+    lock.exec('BEGIN EXCLUSIVE');
+    await writeFile(
+      marker,
       JSON.stringify({ pid: process.pid, startedAt: new Date().toISOString() }),
-      'utf8',
+      { flag: 'wx' },
     );
+    if (await liveRestoreLock(restoreLock)) {
+      throw new Error(
+        'Database restore began while Simple Memory was starting; retry after restore',
+      );
+    }
   } catch (error) {
-    await rm(marker, { force: true }).catch(() => undefined);
+    lock.close();
+    await removeLease(marker);
     throw error;
-  } finally {
-    await handle.close();
-  }
-  if (await liveRestoreLock(restoreLock)) {
-    await rm(marker, { force: true });
-    throw new Error('Database restore began while Simple Memory was starting; retry after restore');
   }
   let released = false;
   return {
+    owner,
     release: async () => {
       if (released) return;
       released = true;
-      await rm(marker, { force: true });
+      lock.close();
+      await removeLease(marker);
     },
   };
 }

@@ -1,12 +1,8 @@
 import { AuthorizationService } from './access/authorization.js';
-import { createMemoryService } from './application/create-service.js';
+import { openMemoryService } from './application/create-service.js';
 import type { AppConfig } from './config.js';
 import { Logger } from './logger.js';
 import { managedModelRuntime } from './models/managed-runtime.js';
-import {
-  acquireDatabaseServerLease,
-  withDatabaseMaintenance,
-} from './operations/database-runtime.js';
 import { prepareSqliteBinaries } from './storage/sqlite.js';
 
 export async function startServer(config: AppConfig) {
@@ -16,16 +12,7 @@ export async function startServer(config: AppConfig) {
   const modelRuntime = managedModelRuntime(config, logger);
   const startup = new AbortController();
   const startupIndexCutoff = new Date().toISOString();
-  const serverLease = await acquireDatabaseServerLease(config.databasePath);
-  let service: ReturnType<typeof createMemoryService>;
-  try {
-    service = await withDatabaseMaintenance(config.databasePath, 'schema', () =>
-      createMemoryService(config, { modelRuntime }),
-    );
-  } catch (error) {
-    await serverLease.release();
-    throw error;
-  }
+  const { service, close: closeService } = await openMemoryService(config, { modelRuntime });
   let pendingIndexDrain = Promise.resolve();
   const startPendingIndexDrain = (): void => {
     pendingIndexDrain = modelRuntime
@@ -51,11 +38,7 @@ export async function startServer(config: AppConfig) {
       if (config.modelsEnabled) await service.stopModels();
       await pendingIndexDrain;
     } finally {
-      try {
-        await service.close();
-      } finally {
-        await serverLease.release();
-      }
+      await closeService();
     }
   };
   return { service, authorization, logger, close, startPendingIndexDrain };

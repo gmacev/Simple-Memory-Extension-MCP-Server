@@ -1,13 +1,17 @@
 #!/usr/bin/env node
 import { deepEqual } from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import * as sqliteVec from 'sqlite-vec';
 import { loadConfig } from '../dist/config.js';
 import { Logger } from '../dist/logger.js';
+import {
+  acquireDatabaseServerLease,
+  serverLeaseEnded,
+} from '../dist/operations/database-runtime.js';
 import { MemoryStore } from '../dist/storage/memory-store.js';
 import { linkTraversalIndexesSql } from '../dist/storage/migrations/002-link-traversal-indexes.js';
 import { revisionAwareFeedbackSql } from '../dist/storage/migrations/003-revision-aware-feedback.js';
@@ -163,7 +167,7 @@ function createV6Fixture(databasePath) {
   database.close();
 }
 
-function run() {
+async function run() {
   const config = loadConfig();
   createV6Fixture(config.databasePath);
   const profile = {
@@ -174,11 +178,12 @@ function run() {
     instructionHash: createHash('sha256').update(config.queryInstruction).digest('hex'),
   };
   const logger = new Logger('error');
-  let store = new MemoryStore(config, logger);
+  const lease = await acquireDatabaseServerLease(config.databasePath);
+  let store = new MemoryStore(config, logger, lease.owner);
   const migration = store.migrationStatus();
   assert(
-    migration.fromVersion === 6 && migration.toVersion === 13,
-    'v6 should migrate through v13',
+    migration.fromVersion === 6 && migration.toVersion === 14,
+    'v6 should migrate through v14',
   );
   assert(
     migration.backupPath && existsSync(migration.backupPath),
@@ -232,14 +237,51 @@ function run() {
   });
   assert(failedClaim, 'a third generation job should be claimable before interruption');
   store.failClaimedIndexJob(failedClaim.id, 'simulated failure');
+  // A second host is already open while the first still owns its claim.
+  const alias = path.join(dataDir, 'alias.db');
+  try {
+    symlinkSync(config.databasePath, alias);
+    assert(!serverLeaseEnded(alias, lease.owner), 'a file symlink must share the live lease');
+  } catch (error) {
+    if (process.platform !== 'win32' || error.code !== 'EPERM') throw error;
+  }
+  const orphan = path.join(
+    `${config.databasePath}.runtime`,
+    'lease-server-2147483647-00000000-0000-0000-0000-000000000000-v2.sqlite',
+  );
+  new DatabaseSync(orphan).close();
+  const peerLease = await acquireDatabaseServerLease(config.databasePath);
+  assert(!existsSync(orphan), 'cleanup must remove a dead host lock without a marker');
+  const peer = new MemoryStore(config, logger, peerLease.owner);
+  assert(
+    !serverLeaseEnded(config.databasePath, lease.owner),
+    'the active lease must survive a peer scan',
+  );
+  assert(!peer.hasPendingIndexJobs(), 'disabled models must not wake for generation work');
   store.close();
-
-  store = new MemoryStore(config, logger);
+  await lease.release();
+  // Simulate leftover files and an unrelated process with the very same PID.
+  const marker = path.join(`${config.databasePath}.runtime`, lease.owner);
+  writeFileSync(marker, JSON.stringify({ pid: process.pid }));
+  new DatabaseSync(
+    path.join(path.dirname(marker), `lease-${path.basename(marker, '.json')}.sqlite`),
+  ).close();
+  assert(
+    serverLeaseEnded(config.databasePath, lease.owner),
+    'PID reuse must not protect an unlocked lease',
+  );
+  store = peer;
   const resumed = store.prepareEmbeddingGeneration(profile);
   assert(
     resumed.completed === 1 && resumed.pending === 3,
     'resume should retain completed work and retry unfinished jobs',
   );
+  const enabled = new MemoryStore({ ...config, modelsEnabled: true }, logger);
+  assert(enabled.hasPendingIndexJobs(), 'current generation alone must wake a models-enabled peer');
+  enabled.close();
+  const nextLease = await acquireDatabaseServerLease(config.databasePath);
+  assert(!existsSync(marker), 'startup must prune the stale same-PID lease');
+  await nextLease.release();
   let claimed = store.claimNextPendingRevision(undefined, { embeddingGenerationId: prepared.id });
   while (claimed) {
     store.markIndexStatus(claimed.revisionId, 'ready', undefined, {
@@ -251,6 +293,7 @@ function run() {
   const complete = store.finishEmbeddingGeneration(profile);
   assert(complete.status === 'complete' && complete.completed === 4, 'generation should complete');
   store.close();
+  await peerLease.release();
 
   store = new MemoryStore(config, logger);
   const repeated = store.prepareEmbeddingGeneration(profile);
@@ -329,7 +372,7 @@ function run() {
 
 let result;
 try {
-  result = run();
+  result = await run();
 } finally {
   rmSync(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 250 });
 }

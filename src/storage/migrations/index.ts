@@ -17,6 +17,7 @@ import { multilingualTemporalProjectionSql } from './011-multilingual-temporal-p
 
 import { temporalPassagesSql } from './012-temporal-passages.js';
 import { phraseCandidatesSql } from './013-phrase-candidates.js';
+import { indexJobOwnerSql } from './014-index-job-owner.js';
 
 interface Migration {
   version: number;
@@ -51,6 +52,7 @@ const migrations = [
   { version: 11, name: 'multilingual-temporal-projection', sql: multilingualTemporalProjectionSql },
   { version: 12, name: 'temporal-passages', sql: temporalPassagesSql },
   { version: 13, name: 'phrase-candidates', sql: phraseCandidatesSql },
+  { version: 14, name: 'index-job-owner', sql: indexJobOwnerSql },
 ] satisfies readonly Migration[];
 
 export const currentSchemaVersion = migrations.at(-1)?.version ?? 0;

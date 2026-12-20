@@ -462,6 +462,7 @@ export const toolOutputSchemas = {
         stateEvents: z.number().int().nonnegative().optional(),
         modelProfiles: z.number().int().nonnegative().optional(),
         pendingJobs: z.number().int().nonnegative(),
+        runningJobs: z.number().int().nonnegative(),
         logicalKeys: z.number().int().nonnegative().optional(),
         merges: mergeStatusOutputSchema.optional(),
         modelsEnabled: z.boolean(),

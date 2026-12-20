@@ -180,7 +180,8 @@ async function waitForIndexed(minimumIndexed = 1, target = client) {
     if (
       status.modelRuntime === 'ready' &&
       status.memories.indexed >= minimumIndexed &&
-      !status.pendingJobs
+      !status.pendingJobs &&
+      !status.runningJobs
     ) {
       return;
     }

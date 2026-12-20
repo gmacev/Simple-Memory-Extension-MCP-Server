@@ -140,12 +140,9 @@ async function probeRetries() {
     const indexer = new Indexer(config, store, models, logger);
     const lexical = await indexer.indexRevision(id);
     assert(lexical.indexStatus === 'lexical-only', 'timeout must preserve lexical fallback');
-    assert(
-      !store.hasPendingOrdinaryIndexJobs() && !store.claimNextPendingRevision(),
-      'no immediate retry',
-    );
+    assert(!store.hasPendingIndexJobs() && !store.claimNextPendingRevision(), 'no immediate retry');
     age.run('-45 seconds', id);
-    assert(store.hasPendingOrdinaryIndexJobs(), 'first retry must become available');
+    assert(store.hasPendingIndexJobs(), 'first retry must become available');
     await indexer.indexPending();
     age.run('-45 seconds', id);
     assert(!store.claimNextPendingRevision(), 'second retry needs longer backoff');

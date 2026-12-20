@@ -8,6 +8,7 @@ import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promis
 import { connect } from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as delay } from 'node:timers/promises';
 import { Client } from '@modelcontextprotocol/client';
 import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
@@ -108,7 +109,7 @@ async function checkShutdownDuringImports() {
 import os
 import time
 Path("pid").write_text(str(os.getpid()))
-Path("pid").rename("importing")
+Path("pid").replace("importing")
 time.sleep(60)
 `,
   );
@@ -128,7 +129,9 @@ time.sleep(60)
     SIMPLE_MEMORY_PYTHON_PROJECT: project,
     SIMPLE_MEMORY_DB_PATH: path.join(project, 'empty.db'),
   };
-  const first = await open(env);
+  // Connect directly so a disposable negotiation host cannot publish a
+  // different worker's PID. The second client still exercises auto negotiation.
+  const first = await open(env, 'legacy');
   const second = await open(env);
   assert.equal(first.pid, second.pid);
   const marker = path.join(project, 'importing');
@@ -136,7 +139,11 @@ time.sleep(60)
   assert.ok(existsSync(marker), 'worker never began importing');
   const worker = Number(await readFile(marker, 'utf8'));
   const launcher = (await first.status()).modelLauncherPid;
-  assert.ok(launcher && worker > 0);
+  assert.ok(
+    launcher && worker > 0,
+    `Missing import process: launcher=${launcher}, worker=${worker}`,
+  );
+  process.kill(worker, 0);
   await first.client.close();
   assert.equal((await second.status()).modelLauncherPid, launcher);
   process.kill(worker, 0);
@@ -157,7 +164,36 @@ time.sleep(60)
     /outcome unknown/i,
   );
   for (let i = 0; i < 100 && !(await observer.status()).memories.total; i++) await delay(50);
-  assert.equal((await observer.status()).memories.total, 1);
+  const active = await observer.status();
+  assert.equal(active.memories.total, 1);
+  assert.equal(active.runningJobs, 1);
+  assert.equal(active.pendingJobs, 0);
+  const directory = `${env.SIMPLE_MEMORY_DB_PATH}.runtime`;
+  const markers = async () =>
+    (await readdir(directory)).filter((name) => name.startsWith('server-'));
+  const [original] = await markers();
+  assert.ok(original?.startsWith(`server-${writer.pid}-`));
+  // Another live server must not steal a slow claim, even past the old timeout.
+  const db = new DatabaseSync(env.SIMPLE_MEMORY_DB_PATH);
+  try {
+    db.exec("UPDATE index_jobs SET updated_at=datetime('now','-16 minutes')");
+    // Exact recovery statement used by an already connected schema 13 server.
+    db.prepare(`UPDATE index_jobs SET status = 'pending', updated_at = ?
+      WHERE status = 'running' AND julianday(updated_at) < julianday('now', '-15 minutes')`).run(
+      new Date().toISOString(),
+    );
+    const peer = await open({ ...env, SIMPLE_MEMORY_LOG_LEVEL: 'warn' }, 'legacy');
+    assert.notEqual(peer.pid, writer.pid);
+    assert.ok((await markers()).includes(original));
+    const job = db.prepare('SELECT claim_owner, attempts FROM index_jobs').get();
+    assert.equal(job.claim_owner, original);
+    assert.equal(job.attempts, 1);
+    await peer.client.close();
+    await waitExited(peer.pid);
+    db.exec("UPDATE index_jobs SET updated_at=datetime('now')");
+  } finally {
+    db.close();
+  }
   process.kill(writer.pid, 'SIGKILL');
   await interrupted;
   await waitExited(writer.pid);
@@ -166,7 +202,21 @@ time.sleep(60)
   assert.notEqual(recovered.serverPid, writer.pid);
   assert.equal((await observer.status()).serverPid, recovered.serverPid);
   assert.equal(recovered.memories.total, 1);
+  assert.equal(recovered.runningJobs, 1);
+  const [replacement] = await markers();
+  assert.ok(replacement?.startsWith(`server-${recovered.serverPid}-`));
+  assert.deepEqual(await markers(), [replacement]);
+  const inspection = new DatabaseSync(env.SIMPLE_MEMORY_DB_PATH, { readOnly: true });
+  try {
+    const job = inspection.prepare('SELECT claim_owner, attempts FROM index_jobs').get();
+    assert.equal(job.claim_owner, replacement);
+    assert.equal(job.attempts, 2);
+  } finally {
+    inspection.close();
+  }
   await Promise.all([writer.client.close(), observer.client.close()]);
+  await waitExited(recovered.serverPid);
+  assert.deepEqual(await markers(), []);
 }
 
 try {
@@ -198,19 +248,28 @@ try {
   const oversized = connect(address(endpoint, key));
   await once(oversized, 'connect');
   await authenticate(oversized, key, 'bridge');
-  const closed = new Promise((resolve) => oversized.once('close', resolve));
-  oversized.on('error', (error) => {
-    if (!['EPIPE', 'ECONNRESET', 'EOF'].includes(error.code)) throw error;
+  let sent = 0;
+  const closed = new Promise((resolve, reject) => {
+    oversized.once('close', resolve);
+    oversized.on('error', (error) => {
+      if (!['EPIPE', 'ECONNRESET', 'EOF'].includes(error.code)) reject(error);
+    });
+    oversized.setTimeout(5000, () =>
+      reject(new Error(`Oversized connection stalled at ${sent} bytes`)),
+    );
   });
   try {
     oversized.resume();
-    oversized.write(Buffer.alloc(12 * 1024 * 1024, 32));
-    await Promise.race([
-      closed,
-      delay(5000, undefined, { ref: false }).then(() =>
-        assert.fail('Oversized connection retained'),
-      ),
-    ]);
+    // The SDK repeatedly copies the accumulated frame as it arrives. Small
+    // socket buffers can make delivery itself take several seconds. Bound
+    // inactivity while writing and after delivery, not total transfer time.
+    const chunk = Buffer.alloc(256 * 1024, 32);
+    while (sent < 12 * 1024 * 1024 && !oversized.destroyed) {
+      sent += chunk.length;
+      await Promise.race([closed, new Promise((resolve) => oversized.write(chunk, resolve))]);
+    }
+    await closed;
+    assert.ok(sent > 10 * 1024 * 1024, 'Connection closed before exceeding the SDK frame limit');
   } finally {
     oversized.destroy();
   }

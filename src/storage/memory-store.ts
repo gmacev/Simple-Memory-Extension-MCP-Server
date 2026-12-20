@@ -45,6 +45,7 @@ import type {
 } from '../domain/types.js';
 import { flatten, searchableProjection } from '../indexing/projector.js';
 import type { Logger } from '../logger.js';
+import { serverLeaseEnded } from '../operations/database-runtime.js';
 import { passageRef } from '../retrieval/passage-ref.js';
 import { passageText, segmentTimes } from '../retrieval/temporal.js';
 import { compileSchema } from '../validation.js';
@@ -363,6 +364,7 @@ export class MemoryStore {
   public constructor(
     private readonly config: AppConfig,
     private readonly logger: Logger,
+    private readonly claimOwner: string | null = null,
   ) {
     mkdirSync(path.dirname(config.databasePath), { recursive: true });
     this.database = openDatabase(config.databasePath);
@@ -2237,7 +2239,7 @@ export class MemoryStore {
 
   public deferIndexJob(revisionId: string): void {
     this.prepare(
-      `UPDATE index_jobs SET status = 'pending', error = NULL, updated_at = ?
+      `UPDATE index_jobs SET status = 'pending', claim_owner = NULL, error = NULL, updated_at = ?
        WHERE revision_id = ? AND status = 'running' AND embedding_generation_id IS NULL`,
     ).run(now(), revisionId);
   }
@@ -2247,25 +2249,39 @@ export class MemoryStore {
   }
 
   public recoverExpiredIndexJobs(): void {
-    if (
-      !this.getRow(
-        "SELECT 1 FROM index_jobs WHERE status = 'running' AND julianday(updated_at) < julianday('now', '-15 minutes') LIMIT 1",
+    // Older builds do not record ownership. Only those jobs expire by age.
+    const owners = this.allRows(
+      `SELECT DISTINCT claim_owner FROM index_jobs WHERE status = 'running'
+       AND (claim_owner IS NOT NULL OR julianday(updated_at) < julianday('now', '-15 minutes'))`,
+    );
+    for (const { claim_owner: owner } of owners) {
+      if (
+        typeof owner === 'string' &&
+        (owner === this.claimOwner || !serverLeaseEnded(this.config.databasePath, owner))
       )
-    )
-      return;
-    this.database
-      .prepare(
-        `UPDATE index_jobs SET status = 'pending', updated_at = ?
-         WHERE status = 'running' AND julianday(updated_at) < julianday('now', '-15 minutes')`,
-      )
-      .run(now());
+        continue;
+      // Recheck ownership under the write lock. Another server may already
+      // have recovered and claimed this work since the SELECT.
+      this.prepare(
+        `UPDATE index_jobs SET status = 'pending', claim_owner = NULL, updated_at = ?
+         WHERE status = 'running' AND claim_owner IS ?
+         AND (claim_owner IS NOT NULL OR julianday(updated_at) < julianday('now', '-15 minutes'))`,
+      ).run(now(), owner === null ? null : String(owner));
+    }
   }
 
-  public hasPendingOrdinaryIndexJobs(): boolean {
+  public hasPendingIndexJobs(): boolean {
     return Boolean(
       this.getRow(
-        `SELECT 1 FROM index_jobs WHERE ${INDEX_JOB_DUE} AND embedding_generation_id IS NULL LIMIT 1`,
+        `SELECT 1 FROM index_jobs WHERE ${INDEX_JOB_DUE}
+         AND (embedding_generation_id IS NULL OR embedding_generation_id = (
+           SELECT id FROM embedding_index_generations
+           WHERE id = ? AND is_current = 1 AND status = 'running'
+         )) LIMIT 1`,
         Number(this.canRetryEmbeddings),
+        this.config.modelsEnabled
+          ? embeddingProfileId(configuredEmbeddingProfile(this.config))
+          : null,
       ),
     );
   }
@@ -2275,10 +2291,10 @@ export class MemoryStore {
       this.database
         .prepare(
           `UPDATE index_jobs
-         SET status = 'running', attempts = attempts + 1, error = NULL, updated_at = ?
+         SET status = 'running', attempts = attempts + 1, error = NULL, updated_at = ?, claim_owner = ?
          WHERE revision_id = ? AND status = 'pending' AND embedding_generation_id IS NULL`,
         )
-        .run(now(), revisionId).changes === 1
+        .run(now(), this.claimOwner, revisionId).changes === 1
     );
   }
 
@@ -2293,7 +2309,7 @@ export class MemoryStore {
 
   public releaseClaimedIndexJob(jobId: string): void {
     this.prepare(
-      "UPDATE index_jobs SET status = 'pending', updated_at = ? WHERE id = ? AND status = 'running'",
+      "UPDATE index_jobs SET status = 'pending', claim_owner = NULL, updated_at = ? WHERE id = ? AND status = 'running'",
     ).run(now(), jobId);
   }
 
@@ -2321,10 +2337,10 @@ export class MemoryStore {
       const claimed = this.database
         .prepare(
           `UPDATE index_jobs
-           SET status = 'running', attempts = attempts + 1, error = NULL, updated_at = ?
+           SET status = 'running', attempts = attempts + 1, error = NULL, updated_at = ?, claim_owner = ?
            WHERE id = ? AND status = 'pending'`,
         )
-        .run(now(), String(job.id));
+        .run(now(), this.claimOwner, String(job.id));
       return claimed.changes === 1
         ? {
             id: String(job.id),
@@ -3526,12 +3542,13 @@ export class MemoryStore {
        JOIN memories memory ON memory.id = event.memory_id${scopedWhere('memory.space_id')}`,
       ...scopedParameters,
     );
-    const pendingCount = this.requireRow(
-      `SELECT COUNT(*) AS count
+    const jobs = this.requireRow(
+      `SELECT COUNT(*) FILTER (WHERE job.status = 'pending') AS pending,
+              COUNT(*) FILTER (WHERE job.status = 'running') AS running
        FROM index_jobs job
        JOIN memory_revisions revision ON revision.id = job.revision_id
        JOIN memories memory ON memory.id = revision.memory_id
-       WHERE job.status = 'pending'${scopedAnd('memory.space_id')}`,
+       WHERE job.status IN ('pending', 'running')${scopedAnd('memory.space_id')}`,
       ...scopedParameters,
     );
     const logicalKeyCount = this.requireRow(
@@ -3559,7 +3576,8 @@ export class MemoryStore {
       segments: Number(segmentCount.count),
       stateEvents: Number(stateEventCount.count),
       modelProfiles: Number(modelProfileCount.count),
-      pendingJobs: Number(pendingCount.count),
+      pendingJobs: Number(jobs.pending),
+      runningJobs: Number(jobs.running),
       logicalKeys: Number(logicalKeyCount.count),
       merges: {
         operations: Number(mergeOperationCount.count),
@@ -3658,6 +3676,8 @@ export class MemoryStore {
     }
 
     const timestamp = now();
+    // A previous upgrader may have died while we waited for the embedding lock.
+    this.recoverExpiredIndexJobs();
     const resumesCurrentGeneration = existing != null && Number(existing.is_current) === 1;
     const cutoff = resumesCurrentGeneration ? String(existing.revision_cutoff) : timestamp;
     transaction(this.database, () => {
@@ -3762,7 +3782,7 @@ export class MemoryStore {
         .prepare(
           `UPDATE index_jobs
            SET status = 'pending', error = NULL, updated_at = ?
-           WHERE embedding_generation_id = ? AND status IN ('running', 'failed')`,
+           WHERE embedding_generation_id = ? AND (status = 'failed' OR (status = 'running' AND claim_owner IS NULL))`,
         )
         .run(timestamp, id);
       this.database

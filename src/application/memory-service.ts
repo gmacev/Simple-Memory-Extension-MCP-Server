@@ -457,6 +457,7 @@ export class MemoryService {
         vectorAvailable: storageStatus.vectorAvailable,
         memories,
         pendingJobs: storageStatus.pendingJobs,
+        runningJobs: storageStatus.runningJobs,
         modelsEnabled: this.config.modelsEnabled,
         ...runtimeStatus,
       };
@@ -471,6 +472,7 @@ export class MemoryService {
         segments: storageStatus.segments,
         stateEvents: storageStatus.stateEvents,
         pendingJobs: storageStatus.pendingJobs,
+        runningJobs: storageStatus.runningJobs,
         logicalKeys: storageStatus.logicalKeys,
         merges: storageStatus.merges,
         modelsEnabled: this.config.modelsEnabled,
@@ -528,7 +530,7 @@ export class MemoryService {
   public hasPendingIndexWork(): boolean {
     return (
       (!this.modelRuntime || this.store.acceptsEmbeddingProfile()) &&
-      this.store.hasPendingOrdinaryIndexJobs()
+      this.store.hasPendingIndexJobs()
     );
   }
 

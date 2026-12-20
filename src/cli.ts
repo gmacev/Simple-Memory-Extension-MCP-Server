@@ -1,12 +1,12 @@
 #!/usr/bin/env node
 import { writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import { createMemoryService } from './application/create-service.js';
+import { openMemoryService } from './application/create-service.js';
 import { loadConfig, publicConfig } from './config.js';
 import { Logger } from './logger.js';
 import { managedModelRuntime } from './models/managed-runtime.js';
 import { backupDatabase, restoreDatabase } from './operations/database-operations.js';
-import { withDatabaseMaintenance, withEmbeddingUpgrade } from './operations/database-runtime.js';
+import { withEmbeddingUpgrade } from './operations/database-runtime.js';
 import { prepareSqliteBinaries } from './storage/sqlite.js';
 import { SIMPLE_MEMORY_VERSION } from './version.js';
 
@@ -100,9 +100,10 @@ Usage:
       ? managedModelRuntime(config, new Logger(config.logLevel))
       : null;
   await modelRuntime?.prepare();
-  const service = await withDatabaseMaintenance(config.databasePath, 'schema', () =>
-    createMemoryService(config, { forwardModelStderr: showsModelProgress, modelRuntime }),
-  );
+  const { service, close } = await openMemoryService(config, {
+    forwardModelStderr: showsModelProgress,
+    modelRuntime,
+  });
   try {
     if (command === 'doctor') {
       const status = await service.status(false);
@@ -155,7 +156,7 @@ Usage:
     }
     throw new Error('Unknown command. Run memoryctl --help for available commands.');
   } finally {
-    await service.close();
+    await close();
   }
 }
 

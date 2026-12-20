@@ -1,6 +1,8 @@
 #!/usr/bin/env node
+import { rejects } from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { existsSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -8,7 +10,10 @@ import { fileURLToPath } from 'node:url';
 import { createMemoryService } from '../dist/application/create-service.js';
 import { loadConfig } from '../dist/config.js';
 import { backupDatabase, restoreDatabase } from '../dist/operations/database-operations.js';
-import { acquireDatabaseServerLease } from '../dist/operations/database-runtime.js';
+import {
+  acquireDatabaseRestoreLease,
+  acquireDatabaseServerLease,
+} from '../dist/operations/database-runtime.js';
 import { currentSchemaVersion } from '../dist/storage/migrations/index.js';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -17,6 +22,49 @@ const dataDir = mkdtempSync(path.join(tmpdir(), 'simple-memory-operations-'));
 
 function assert(condition, message) {
   if (!condition) throw new Error(`Operations probe failed: ${message}`);
+}
+
+async function probeLeaseCleanup(databasePath) {
+  const directory = `${databasePath}.runtime`;
+  const lease = await acquireDatabaseServerLease(databasePath);
+  const lock = path.join(directory, `lease-${path.basename(lease.owner, '.json')}.sqlite`);
+  assert(existsSync(lock) && !existsSync(`${lock}-journal`), 'lease must avoid disk journals');
+  await lease.release();
+  const journal = `${lock}-journal`;
+  const unrelated = path.join(directory, 'other.sqlite-journal');
+  writeFileSync(journal, Buffer.alloc(512));
+  writeFileSync(unrelated, 'keep');
+  const marker = path.join(directory, `server-${process.pid}-${randomUUID()}.json`);
+  const stale = new Date(Date.now() - 86400000);
+  writeFileSync(marker, '{');
+  await rejects(acquireDatabaseRestoreLease(databasePath), /while Simple Memory is running/);
+  assert(
+    !existsSync(journal) && existsSync(unrelated),
+    'only orphan lease journals should be pruned',
+  );
+  writeFileSync(marker, JSON.stringify({ pid: process.pid, startedAt: new Date().toISOString() }));
+  await rejects(acquireDatabaseRestoreLease(databasePath), /while Simple Memory is running/);
+  writeFileSync(marker, JSON.stringify({ pid: process.pid, startedAt: stale.toISOString() }));
+  await rejects(acquireDatabaseRestoreLease(databasePath), /while Simple Memory is running/);
+  utimesSync(marker, stale, stale);
+  if (process.platform === 'win32' || process.platform === 'darwin') {
+    if (process.platform === 'win32') {
+      const root = process.env.SystemRoot;
+      try {
+        delete process.env.SystemRoot;
+        await rejects(acquireDatabaseRestoreLease(databasePath), /while Simple Memory is running/);
+      } finally {
+        if (root) process.env.SystemRoot = root;
+      }
+    }
+    const restore = await acquireDatabaseRestoreLease(databasePath);
+    await restore.release();
+    assert(!existsSync(marker), 'a process started after a legacy marker cannot own it');
+  } else {
+    await rejects(acquireDatabaseRestoreLease(databasePath), /while Simple Memory is running/);
+    assert(existsSync(marker), 'without a reliable creation timestamp retain the legacy lease');
+    rmSync(marker);
+  }
 }
 
 function probeInvalidConfiguration() {
@@ -124,6 +172,7 @@ async function run() {
   assert(backup.schemaVersion === currentSchemaVersion, 'backup must report the current schema');
   assert(backup.bytes > 0 && existsSync(backupPath), 'backup file must be created');
 
+  await probeLeaseCleanup(config.databasePath);
   const invalidPath = path.join(dataDir, 'not-a-database.db');
   writeFileSync(invalidPath, 'not sqlite', 'utf8');
   const serverLease = await acquireDatabaseServerLease(config.databasePath);

@@ -217,6 +217,10 @@ time.sleep(60)
   await Promise.all([writer.client.close(), observer.client.close()]);
   await waitExited(recovered.serverPid);
   assert.deepEqual(await markers(), []);
+  assert.deepEqual(
+    (await readdir(directory)).filter((name) => name.startsWith('lease-server-')),
+    [],
+  );
 }
 
 try {

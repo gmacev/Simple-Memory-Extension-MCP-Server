@@ -1,8 +1,10 @@
+import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { realpathSync, statSync } from 'node:fs';
+import { existsSync, realpathSync, statSync } from 'node:fs';
 import { mkdir, open, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { promisify } from 'node:util';
 import { gt } from 'semver';
 import { withProcessLock } from './process-lock.js';
 
@@ -86,6 +88,64 @@ function processExists(pid: number): boolean {
   }
 }
 
+const exec = promisify(execFile);
+
+// Only use OS-recorded wall-clock creation times. In particular, Linux ps
+// reconstructs start time from uptime and the current clock. A clock change
+// could make the real owner look newer than its marker.
+async function processCreatedAt(pid: number): Promise<number | null> {
+  const options = { timeout: 3000, windowsHide: true, encoding: 'utf8' as const };
+  if (process.platform === 'win32') {
+    const root = process.env.SystemRoot;
+    if (!root || !path.isAbsolute(root)) return null;
+    const shell = path.join(root, 'System32/WindowsPowerShell/v1.0/powershell.exe');
+    const { stdout } = await exec(
+      shell,
+      [
+        '-NoProfile',
+        '-NonInteractive',
+        '-Command',
+        `[DateTimeOffset]::new([Diagnostics.Process]::GetProcessById(${String(pid)}).StartTime).ToUnixTimeMilliseconds()`,
+      ],
+      options,
+    );
+    return Number(stdout.trim());
+  }
+  if (process.platform === 'darwin') {
+    const { stdout } = await exec('/bin/ps', ['-p', String(pid), '-o', 'lstart='], {
+      ...options,
+      env: { LC_ALL: 'C', TZ: 'UTC' },
+    });
+    return Date.parse(`${stdout.trim()} UTC`);
+  }
+  return null;
+}
+
+// Legacy servers have only a PID and timestamp. Consult the OS only on
+// restore, never on the normal MCP startup or job polling paths.
+async function legacyOwnerReplaced(marker: string, pid: number): Promise<boolean> {
+  try {
+    const data = JSON.parse(await readFile(marker, 'utf8')) as {
+      pid?: unknown;
+      startedAt?: unknown;
+    };
+    if (data.pid !== pid || typeof data.startedAt !== 'string') return false;
+    const created = Date.parse(data.startedAt);
+    if (!Number.isFinite(created) || new Date(created).toISOString() !== data.startedAt)
+      return false;
+    // Allow for rounding and small wall clock corrections.
+    const threshold = Math.max(created, statSync(marker).mtimeMs) + 60_000;
+    if (threshold >= Date.now()) return false;
+    const start = await processCreatedAt(pid);
+    return (
+      start !== null && Number.isSafeInteger(start) && start <= Date.now() && start > threshold
+    );
+  } catch {
+    // Incomplete marker, permission denied or missing tool. Keep blocking restore.
+    return false;
+  }
+}
+
 async function liveRestoreLock(file: string): Promise<boolean> {
   try {
     const parsed = JSON.parse(await readFile(file, 'utf8')) as { pid?: unknown };
@@ -133,11 +193,13 @@ export function serverLeaseEnded(databasePath: string, owner: string): boolean {
 }
 
 async function removeLease(marker: string): Promise<void> {
-  await rm(leaseLockPath(marker), { force: true });
+  const lock = leaseLockPath(marker);
+  await rm(lock, { force: true });
+  await rm(`${lock}-journal`, { force: true });
   await rm(marker, { force: true });
 }
 
-async function activeServerPids(directory: string): Promise<number[]> {
+async function activeServerPids(directory: string, restoring = false): Promise<number[]> {
   const entries = await readdir(directory).catch((error: unknown) => {
     if (error instanceof Error && 'code' in error && error.code === 'ENOENT') return [];
     throw error;
@@ -145,6 +207,14 @@ async function activeServerPids(directory: string): Promise<number[]> {
   const active: number[] = [];
   const files = new Set(entries);
   for (const entry of entries) {
+    // v3.17.2 could leave just the rollback journal after crash recovery.
+    if (/^lease-server-[1-9]\d*-[a-f0-9-]{36}-v2\.sqlite-journal$/.test(entry)) {
+      const lock = entry.slice(0, -'-journal'.length);
+      if (!files.has(lock) && !existsSync(path.join(directory, lock))) {
+        await rm(path.join(directory, entry), { force: true });
+      }
+      continue;
+    }
     // A crash before publishing the marker may leave only the lock file.
     // Never unlink a file between its creation and BEGIN EXCLUSIVE.
     if (entry.startsWith('lease-') && entry.endsWith('.sqlite')) {
@@ -156,7 +226,7 @@ async function activeServerPids(directory: string): Promise<number[]> {
         !processExists(Number(match[1])) &&
         leaseEnded(path.join(directory, owner))
       ) {
-        await rm(path.join(directory, entry), { force: true });
+        await removeLease(path.join(directory, owner));
       }
       continue;
     }
@@ -166,7 +236,10 @@ async function activeServerPids(directory: string): Promise<number[]> {
     if (!match) continue;
     const pid = Number(match[1]);
     const marker = path.join(directory, entry);
-    if (match[2] ? !leaseEnded(marker) : processExists(pid)) active.push(pid);
+    const live = match[2]
+      ? !leaseEnded(marker)
+      : processExists(pid) && !(restoring && (await legacyOwnerReplaced(marker, pid)));
+    if (live) active.push(pid);
     else await removeLease(marker);
   }
   return [...new Set(active)].sort((left, right) => left - right);
@@ -186,7 +259,8 @@ export async function acquireDatabaseServerLease(
   const marker = path.join(directory, owner);
   const lock = new DatabaseSync(leaseLockPath(marker));
   try {
-    lock.exec('BEGIN EXCLUSIVE');
+    // This disposable file holds only a lock. No database payload needs rollback.
+    lock.exec('PRAGMA journal_mode=MEMORY; BEGIN EXCLUSIVE');
     await writeFile(
       marker,
       JSON.stringify({ pid: process.pid, startedAt: new Date().toISOString() }),
@@ -246,7 +320,7 @@ export async function acquireDatabaseRestoreLease(
   }
   if (!acquired) throw new Error('Could not acquire the database restore lock');
   try {
-    const active = await activeServerPids(directory);
+    const active = await activeServerPids(directory, true);
     if (active.length > 0) {
       throw new Error(
         `Cannot restore while Simple Memory is running (active process IDs: ${active.join(', ')}). Stop every MCP process and retry.`,

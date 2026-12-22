@@ -90,6 +90,11 @@ async function run() {
       title: 'Readable destination',
       content: 'readable-destination-marker',
     });
+    await call('memory_create', {
+      spaceId: 'cross-b',
+      kind: 'user-preference',
+      content: { rule: 'Private rule', appliesTo: ['private topic'] },
+    });
     linkToB = await call('memory_link', {
       fromMemoryId: a.id,
       toMemoryId: b.id,
@@ -119,6 +124,9 @@ async function run() {
     assert(expandedIds.includes(c.id), 'authorized relation expansion should cross spaces');
     assert(!expandedIds.includes(b.id), 'relation expansion should not leak unauthorized spaces');
 
+    assert(expanded.preferenceTopics === undefined, 'private topics should stay hidden');
+    await error('memory_list', { spaceId: 'cross-b', preferenceTopics: ['private topic'] });
+    await error('memory_search', { spaceIds: ['cross-b'], query: 'private', mode: 'lexical' });
     const hiddenError = await error('memory_unlink', { linkId: linkToB.id });
     assert(
       hiddenError.includes('not-found-or-inaccessible'),

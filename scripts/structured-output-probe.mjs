@@ -498,6 +498,220 @@ try {
   });
   assert.equal(redirected.redirectedFromMemoryId, duplicate.id, 'logical-key redirect output');
 
+  // The ordinary result is project state. The agent can discover and read
+  // both missing rules without rephrasing the query or expanding the result set.
+  const pref = { spaceId: space.id, kind: 'user-preference' };
+  const lookup = (preferenceTopics, extra = {}) =>
+    call('memory_list', { spaceId: space.id, preferenceTopics, ...extra });
+  const recall = (extra = {}) =>
+    call('memory_search', {
+      query: 'fixturedeployment',
+      spaceIds: [space.id],
+      mode: 'lexical',
+      topK: 1,
+      ...extra,
+    });
+  await call('memory_create', { spaceId: space.id, kind: 'state', content: 'fixturedeployment' });
+  const baseline = await recall();
+  assert.equal(baseline.results.length, 1);
+  const titleRule = {
+    rule: 'Include the service name.',
+    appliesTo: ['PR title', 'review subject'],
+    scope: 'Atlas',
+  };
+  const bodyRule = {
+    rule: 'Include check results.',
+    appliesTo: ['PR body'],
+    exceptions: 'Skip draft reviews.',
+  };
+  const subject = await call('memory_create', { ...pref, content: titleRule });
+  const body = await call('memory_create', {
+    ...pref,
+    content: { ...bodyRule, evidence: 'Source note' },
+  });
+  await call('memory_create', { ...pref, content: 'Legacy rule' });
+  const outside = await call('memory_create', {
+    ...pref,
+    spaceId: 'default',
+    content: { ...titleRule, rule: 'Global only' },
+  });
+  for (const dates of [
+    { expiresAt: '2000-01-01T00:00:00Z' },
+    { validTo: '2000-01-01T00:00:00Z' },
+    { reviewAfter: '2000-01-01T00:00:00Z' },
+    { validFrom: '2099-01-01T00:00:00Z' },
+  ])
+    await call('memory_create', {
+      ...pref,
+      ...dates,
+      content: { rule: 'Unavailable', appliesTo: ['hidden topic'] },
+    });
+  assert.equal((await lookup(['hidden topic'])).items.length, 0);
+  const resultWithTopics = await recall();
+  assert.deepEqual(resultWithTopics.results, baseline.results);
+  assert.equal(resultWithTopics.preferenceCount, 3);
+  assert.deepEqual(resultWithTopics.preferenceTopics.sort(), ['PR body', 'PR title']);
+  const both = await lookup([...resultWithTopics.preferenceTopics, 'review subject']);
+  assert.equal(both.items.length, 2);
+  assert.deepEqual(both.items.find((x) => x.id === subject.id).preference, titleRule);
+  assert.deepEqual(both.items.find((x) => x.id === body.id).preference, bodyRule);
+  const firstPage = await lookup(resultWithTopics.preferenceTopics, { limit: 1 });
+  const lastPage = await lookup(resultWithTopics.preferenceTopics, {
+    limit: 1,
+    cursor: firstPage.nextCursor,
+  });
+  assert.notEqual(firstPage.items[0].id, lastPage.items[0].id);
+  assert.equal(lastPage.nextCursor, undefined);
+  assert.deepEqual(
+    (await lookup(['review subject'], { spaceId: 'default' })).items.map((x) => x.id),
+    [outside.id],
+  );
+  assert.equal((await lookup(['PR'])).items.length, 0);
+  assert.equal(
+    (await client.callTool({ name: 'memory_list', arguments: { preferenceTopics: ['PR body'] } }))
+      .isError,
+    true,
+  );
+  const globalRecall = await recall({ spaceIds: ['default'], kinds: ['user-preference'] });
+  assert.equal(globalRecall.preferenceCount, 1);
+  assert.equal(globalRecall.preferenceTopics, undefined);
+  assert.equal(
+    (await recall({ spaceIds: ['default'], kinds: ['user-preference'], query: 'Global only' }))
+      .preferenceCount,
+    undefined,
+  );
+  const direct = await recall({ query: 'service name' });
+  assert.equal(direct.results[0].id, subject.id);
+  assert.deepEqual(direct.preferenceTopics, ['PR body']);
+  const reminder = {
+    memoryId: subject.id,
+    revisionId: subject.revisionId,
+    scope: 'content',
+    actorType: 'user',
+    signal: 'correct',
+    metadata: { reiterated: true },
+  };
+  const readRule = async () => (await lookup(['review subject'])).items[0];
+  for (const other of [
+    { metadata: {} },
+    { metadata: { reiterated: 1 } },
+    { actorType: 'agent' },
+    { signal: 'verified' },
+    { scope: 'retrieval', signal: 'relevant', query: 'service name' },
+  ])
+    await call('memory_feedback', { ...reminder, ...other });
+  assert.equal((await readRule()).reiterationCount, undefined);
+  for (const idempotencyKey of ['first', 'first', 'second']) {
+    await call('memory_feedback', { ...reminder, idempotencyKey });
+  }
+  assert.equal((await readRule()).reiterationCount, 2);
+  const after = await recall({ query: 'service name' });
+  assert.equal(after.results[0].id, subject.id);
+  assert.equal(after.results[0].reiterationCount, 2);
+  assert.deepEqual(after.preferenceTopics, direct.preferenceTopics);
+  const detail = await call('memory_get', { memoryId: subject.id });
+  assert.equal(detail.feedbackSummary.reiterationCount, 2);
+  assert.equal(detail.revision.id, subject.revisionId);
+  await call('memory_feedback', {
+    ...reminder,
+    memoryId: outside.id,
+    revisionId: outside.revisionId,
+  });
+  assert.equal(
+    (await recall({ spaceIds: ['default'], kinds: ['user-preference'], query: 'Global only' }))
+      .results[0].reiterationCount,
+    1,
+  );
+  const redundant = await call('memory_create', {
+    ...pref,
+    content: titleRule,
+    logicalKey: 'fixture/redundant-title',
+  });
+  await call('memory_feedback', {
+    ...reminder,
+    memoryId: redundant.id,
+    revisionId: redundant.revisionId,
+  });
+  await call('memory_merge', {
+    canonicalMemoryId: subject.id,
+    expectedCanonicalRevisionId: subject.revisionId,
+    duplicates: [{ memoryId: redundant.id, expectedRevisionId: redundant.revisionId }],
+    reason: 'Identical rule, scope and exceptions.',
+  });
+  const mergedRules = await lookup(['review subject']);
+  assert.equal(mergedRules.items.length, 1);
+  assert.equal(mergedRules.items[0].reiterationCount, 2);
+  assert.equal((await call('memory_feedback_list', { memoryId: redundant.id })).items.length, 1);
+  for (const filter of [
+    { mode: 'phrase' },
+    { atTime: new Date().toISOString() },
+    { spaceIds: [] },
+    { explain: true },
+    { kinds: ['state'] },
+    { spaceIds: ['default', space.id] },
+  ]) {
+    const filtered = await recall(filter);
+    assert.equal(filtered.preferenceCount, undefined);
+    assert.equal(filtered.preferenceTopics, undefined);
+  }
+  await call('memory_archive', { memoryId: body.id });
+  assert.equal((await lookup(['PR body'])).items.length, 0);
+  assert.deepEqual((await recall()).preferenceTopics, ['PR title']);
+  await call('memory_revise', {
+    ...pref,
+    memoryId: subject.id,
+    expectedRevisionId: subject.revisionId,
+    content: { ...titleRule, appliesTo: ['release title'] },
+  });
+  assert.equal((await lookup(['PR title'])).items.length, 0);
+  const revisedPreference = (await lookup(['release title'])).items[0];
+  assert.equal(revisedPreference.reiterationCount, undefined);
+  await call('memory_feedback', {
+    memoryId: subject.id,
+    revisionId: revisedPreference.revisionId,
+    scope: 'content',
+    signal: 'stale',
+    actorType: 'user',
+  });
+  assert.equal((await lookup(['release title'])).items.length, 0);
+  assert.equal((await recall()).preferenceTopics, undefined);
+  for (let n = 0; n < 6; n++)
+    await call('memory_create', {
+      ...pref,
+      content: { rule: 'Check the task', appliesTo: [`topic ${n}`] },
+    });
+  const bounded = await recall();
+  assert.equal(bounded.preferenceTopics.length, 4);
+  assert.equal(bounded.preferenceCount, 7);
+  assert.equal((await lookup(bounded.preferenceTopics)).items.length, 4);
+  // An older rule below the primary cutoff must compete before the topic
+  // limit is applied, even when newer preferences dominate the space.
+  const oldRule = await call('memory_create', {
+    ...pref,
+    content: {
+      rule: 'Record rollback readiness for catalogrollout.',
+      appliesTo: ['launch reviews'],
+    },
+  });
+  for (let n = 0; n < 34; n++) {
+    await call('memory_create', {
+      ...pref,
+      content: { rule: 'Use plain language.', appliesTo: [`newsletter ${n}`] },
+    });
+  }
+  const projectFact = await call('memory_create', {
+    spaceId: space.id,
+    kind: 'state',
+    title: 'Latest catalogrollout readiness checks',
+    content: 'catalogrollout readiness catalogrollout readiness',
+  });
+  const ranked = await recall({ query: 'catalogrollout readiness' });
+  assert.equal(ranked.results[0].id, projectFact.id);
+  assert.equal(ranked.preferenceTopics[0], 'launch reviews');
+  assert.equal((await lookup([ranked.preferenceTopics[0]])).items[0].id, oldRule.id);
+  assert(!(await recall()).preferenceTopics.includes('launch reviews'));
+  await call('memory_delete', { memoryId: outside.id });
+
   await call('space_delete', { spaceId: space.id });
   await call('space_restore', { spaceId: space.id });
   await call('memory_delete', { memoryId: duplicate.id });

@@ -178,6 +178,24 @@ const feedbackScopeSchema = z.enum(['content', 'retrieval']);
 const feedbackActorTypeSchema = z.enum(['user', 'agent', 'system', 'external']);
 const storedFeedbackScopeSchema = z.enum(['legacy', 'content', 'retrieval']);
 
+const latestContentSignal = `(SELECT feedback.signal FROM memory_feedback feedback
+        WHERE feedback.revision_id = r.id
+          AND feedback.scope = 'content'
+          AND feedback.signal IN ('verified', 'correct', 'incorrect', 'stale', 'contradicted')
+        ORDER BY feedback.created_at DESC, feedback.id DESC LIMIT 1)`;
+
+// Discovery and topic reads must agree, including after a revision or a review.
+const currentPreference = `m.state = 'active' AND r.kind = 'user-preference'
+  AND (r.valid_from IS NULL OR julianday(r.valid_from) <= julianday('now'))
+  AND (r.valid_to IS NULL OR julianday(r.valid_to) > julianday('now'))
+  AND (r.expires_at IS NULL OR julianday(r.expires_at) > julianday('now'))
+  AND (r.review_after IS NULL OR julianday(r.review_after) > julianday('now'))
+  AND COALESCE(${latestContentSignal}, '') NOT IN ('incorrect','stale','contradicted')`;
+
+const hasPreferenceRule = `json_type(r.content_json, '$.rule') = 'text'
+  AND length(trim(json_extract(r.content_json, '$.rule'))) > 0
+  AND json_type(r.content_json, '$.appliesTo') = 'array'`;
+
 const joinedMemoryColumns = `
   m.id AS memory_record_id,
   m.space_id AS memory_space_id,
@@ -315,6 +333,7 @@ function emptyFeedbackSummary(revisionId: string): FeedbackSummary {
     latestSignal: null,
     latestActorType: null,
     latestAt: null,
+    reiterationCount: 0,
     contentEventCount: 0,
     retrievalEventCount: 0,
   };
@@ -1139,6 +1158,10 @@ export class MemoryStore {
         `WITH standardized AS (
            SELECT revision_id, scope, signal, actor_type, created_at, id,
                   COUNT(*) OVER (PARTITION BY revision_id, scope) AS event_count,
+                  COUNT(*) FILTER (
+                    WHERE scope = 'content' AND actor_type = 'user' AND signal = 'correct'
+                      AND json_type(metadata_json, '$.reiterated') = 'true'
+                  ) OVER (PARTITION BY revision_id, scope) AS reiteration_count,
                   ROW_NUMBER() OVER (
                     PARTITION BY revision_id, scope ORDER BY created_at DESC, id DESC
                   ) AS event_rank
@@ -1151,7 +1174,7 @@ export class MemoryStore {
                 (scope = 'retrieval' AND signal IN ('relevant', 'irrelevant', 'helpful', 'not_helpful'))
               )
          )
-         SELECT revision_id, scope, signal, actor_type, created_at, event_count
+         SELECT revision_id, scope, signal, actor_type, created_at, event_count, reiteration_count
            FROM standardized WHERE event_rank = 1`,
         ...batch,
         ...(atTime ? [atTime] : []),
@@ -1168,6 +1191,7 @@ export class MemoryStore {
             actorType === null ? null : feedbackActorTypeSchema.parse(actorType);
           summary.latestAt = String(row.created_at);
           summary.contentEventCount = Number(row.event_count);
+          summary.reiterationCount = Number(row.reiteration_count);
         } else if (row.scope === 'retrieval') {
           summary.retrievalEventCount = Number(row.event_count);
         }
@@ -1701,6 +1725,41 @@ export class MemoryStore {
     };
   }
 
+  public preferenceIndex(spaceId: string, shown: string[], rankedIds?: string[]) {
+    const from = `FROM memories m JOIN memory_revisions r ON r.id=m.current_revision_id
+      JOIN spaces s ON s.id=m.space_id AND s.deleted_at IS NULL
+      WHERE m.space_id=? AND ${currentPreference}`;
+    const count = Number(this.allRows(`SELECT count(*) AS total ${from}`, spaceId)[0]?.total ?? 0);
+    const topics: string[] = [];
+    if (!rankedIds || count === 0) return { count, topics };
+    // Rank before the scan limit so an old matching rule can still surface.
+    // Unranked rules fill any remaining slots in most-recent-first order.
+    const rank = rankedIds.length
+      ? 'COALESCE((SELECT key FROM json_each(?) WHERE value=m.id), 2147483647),'
+      : '';
+    const omit = shown.length ? `AND m.id NOT IN (${shown.map(() => '?').join(',')})` : '';
+    const rows = this.allRows(
+      `SELECT (SELECT trim(value) FROM json_each(r.content_json,'$.appliesTo')
+        WHERE type='text' AND length(trim(value)) BETWEEN 1 AND 56 ORDER BY key LIMIT 1) AS topic
+      ${from} AND ${hasPreferenceRule} ${omit}
+      ORDER BY ${rank} m.updated_at DESC, m.id DESC LIMIT 32`,
+      spaceId,
+      ...shown,
+      ...(rankedIds.length ? [JSON.stringify(rankedIds)] : []),
+    );
+    for (const { topic } of rows) {
+      if (
+        typeof topic === 'string' &&
+        topic.length <= 56 &&
+        !/[\r\n]/.test(topic) &&
+        !topics.includes(topic)
+      )
+        topics.push(topic);
+      if (topics.length === 4) break;
+    }
+    return { count, topics };
+  }
+
   public listMemories(filters: MemoryListFilters = {}): MemoryListPage {
     const clauses: string[] = [
       'EXISTS (SELECT 1 FROM spaces space WHERE space.id = m.space_id AND space.deleted_at IS NULL)',
@@ -1727,6 +1786,15 @@ export class MemoryStore {
       clauses.push('r.kind = ?');
       parameters.push(filters.kind);
     }
+    if (filters.preferenceTopics) {
+      clauses.push(
+        currentPreference,
+        hasPreferenceRule,
+        `EXISTS (SELECT 1 FROM json_each(r.content_json,'$.appliesTo')
+        WHERE type='text' AND trim(value) IN (${filters.preferenceTopics.map(() => '?').join(',')}))`,
+      );
+      parameters.push(...filters.preferenceTopics);
+    }
     if (filters.cursor) {
       const cursor = decodeListCursor(filters.cursor);
       clauses.push('(m.updated_at < ? OR (m.updated_at = ? AND m.id < ?))');
@@ -1739,11 +1807,6 @@ export class MemoryStore {
       parameters.push(tag);
     }
     if (filters.feedbackStatus) {
-      const latestContentSignal = `(SELECT feedback.signal FROM memory_feedback feedback
-        WHERE feedback.revision_id = r.id
-          AND feedback.scope = 'content'
-          AND feedback.signal IN ('verified', 'correct', 'incorrect', 'stale', 'contradicted')
-        ORDER BY feedback.created_at DESC, feedback.id DESC LIMIT 1)`;
       if (filters.feedbackStatus === 'unreviewed') {
         clauses.push(`${latestContentSignal} IS NULL`);
       } else if (filters.feedbackStatus === 'verified') {
@@ -1754,7 +1817,7 @@ export class MemoryStore {
         clauses.push(`${latestContentSignal} IN ('incorrect', 'stale', 'contradicted')`);
       }
     }
-    const limit = Math.min(filters.limit ?? 50, 200);
+    const limit = Math.min(filters.limit ?? (filters.preferenceTopics ? 8 : 50), 200);
     parameters.push(limit + 1);
     const rows = this.allRows(
       `SELECT ${joinedMemoryColumns},
@@ -1768,6 +1831,7 @@ export class MemoryStore {
               r.valid_to,
               r.expires_at,
               r.review_after
+              ${filters.preferenceTopics ? ', r.content_json' : ''}
          FROM memories m JOIN memory_revisions r ON r.id = m.current_revision_id
          WHERE ${clauses.join(' AND ')}
          ORDER BY m.updated_at DESC, m.id DESC LIMIT ?`,
@@ -1779,9 +1843,19 @@ export class MemoryStore {
     const tagsByRevisionId = this.loadRevisionTags(revisionIds);
     const feedbackSummaries = this.loadFeedbackSummaries(revisionIds);
     const identities = this.loadIdentityInfo(pageRows);
-    const items = pageRows.map((row) =>
-      this.summaryMemoryFromJoinedRow(row, tagsByRevisionId, feedbackSummaries, identities),
-    );
+    const items = pageRows.map((row) => {
+      const summary = this.summaryMemoryFromJoinedRow(
+        row,
+        tagsByRevisionId,
+        feedbackSummaries,
+        identities,
+      );
+      if (!filters.preferenceTopics) return summary;
+      const content = parseJsonValue(String(row.content_json));
+      if (!content || typeof content !== 'object' || Array.isArray(content)) return summary;
+      const { evidence, ...preference } = content;
+      return { ...summary, preference };
+    });
     const last = pageRows.at(-1);
     return {
       items,

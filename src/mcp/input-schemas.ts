@@ -165,6 +165,14 @@ export const toolInputSchemas = {
   ),
   memory_list: compileSchema(
     z.object({
+      preferenceTopics: z
+        .array(z.string().trim().min(1).max(56))
+        .min(1)
+        .max(4)
+        .optional()
+        .describe(
+          'Exact action phrases to match in content.appliesTo (any match). Requires spaceId.',
+        ),
       spaceId: z.string().max(200).optional(),
       state: z.enum(['active', 'archived']).optional(),
       kind: z.string().max(100).optional(),

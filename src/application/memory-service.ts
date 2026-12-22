@@ -256,6 +256,10 @@ export class MemoryService {
     return this.store.getHistoryPage(memoryId, options);
   }
 
+  public preferenceIndex(spaceId: string, shown: string[], rankedIds?: string[]) {
+    return this.store.preferenceIndex(spaceId, shown, rankedIds);
+  }
+
   public listMemories(filters: MemoryListFilters): ReturnType<MemoryStore['listMemories']> {
     return this.store.listMemories(filters);
   }

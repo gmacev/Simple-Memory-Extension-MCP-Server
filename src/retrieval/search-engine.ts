@@ -511,6 +511,9 @@ export class SearchEngine {
       )
       .sort((left, right) => right.score.fusedScore - left.score.fusedScore);
 
+    // Keep the existing ranking before pruning. A preference can be useful
+    // as a topic hint even if it is too weak to return as primary evidence.
+    let beforePruning = ordered;
     const shouldRerank =
       mode === 'quality' ||
       (mode === 'auto' &&
@@ -533,6 +536,7 @@ export class SearchEngine {
           candidate.score.fusedScore += score * 0.05;
         });
         ordered = ordered.sort((left, right) => right.score.fusedScore - left.score.fusedScore);
+        beforePruning = ordered;
         ordered = pruneWeakRerankAlternatives(ordered);
       } catch (error) {
         degraded = true;
@@ -569,6 +573,14 @@ export class SearchEngine {
       results,
       timingMs: Math.round((performance.now() - started) * 100) / 100,
     };
+    if (options.spaceIds?.length === 1 && !options.kinds && !phrase && !temporal) {
+      response.rankedPreferenceIds = beforePruning
+        .filter(
+          ({ record }) =>
+            record.revision.kind === 'user-preference' && record.spaceId === options.spaceIds?.[0],
+        )
+        .map(({ memoryId }) => memoryId);
+    }
     if (Object.keys(stages).length > 0) response.stageTimings = stages;
     if (degradationReason) response.degradationReason = degradationReason;
     return response;

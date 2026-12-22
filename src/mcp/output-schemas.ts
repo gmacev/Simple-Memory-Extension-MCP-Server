@@ -66,6 +66,7 @@ const completeRevisionOutputSchema = z
 const compactFeedbackSummaryOutputSchema = z
   .object({
     feedbackStatus: feedbackStatusSchema,
+    reiterationCount: z.number().int().positive().optional(),
     contentEventCount: z.number().int().nonnegative().optional(),
     retrievalEventCount: z.number().int().nonnegative().optional(),
     latestSignal: contentFeedbackSignalSchema.optional(),
@@ -111,9 +112,12 @@ const memorySummaryBaseShape = {
   reviewAfter: isoDateTimeSchema.optional(),
   reviewDue: z.literal(true).optional(),
   feedbackStatus: feedbackStatusSchema.optional(),
+  reiterationCount: z.number().int().positive().optional(),
 };
 
-const memorySummaryOutputSchema = z.object(memorySummaryBaseShape).strict();
+const memorySummaryOutputSchema = z
+  .object({ ...memorySummaryBaseShape, preference: jsonObjectOutputSchema.optional() })
+  .strict();
 const traversalMemorySummaryOutputSchema = z
   .object({ ...memorySummaryBaseShape, state: memoryStateSchema })
   .strict();
@@ -211,6 +215,7 @@ const searchResultOutputSchema = z
     reviewAfter: isoDateTimeSchema.optional(),
     reviewDue: z.literal(true).optional(),
     feedbackStatus: feedbackStatusSchema.optional(),
+    reiterationCount: z.number().int().positive().optional(),
     sources: z.array(sourceOutputSchema).optional(),
   })
   .strict();
@@ -399,6 +404,8 @@ export const toolOutputSchemas = {
         })
         .strict()
         .optional(),
+      preferenceCount: z.number().int().positive().optional(),
+      preferenceTopics: z.array(z.string()).max(4).optional(),
       results: z.array(searchResultOutputSchema),
       degraded: z.literal(true).optional(),
       degradationReason: z.string().optional(),

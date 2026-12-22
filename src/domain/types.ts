@@ -208,6 +208,7 @@ export interface FeedbackSummary {
   latestSignal: ContentFeedbackSignal | null;
   latestActorType: FeedbackActorType | null;
   latestAt: string | null;
+  reiterationCount: number;
   contentEventCount: number;
   retrievalEventCount: number;
 }
@@ -255,6 +256,7 @@ export interface MemoryFeedbackListPage {
 }
 
 export interface MemoryListFilters {
+  preferenceTopics?: string[];
   spaceId?: string;
   spaceIds?: string[];
   state?: MemoryState;
@@ -266,7 +268,7 @@ export interface MemoryListFilters {
 }
 
 export interface MemoryListPage {
-  items: MemorySummaryRecord[];
+  items: (MemorySummaryRecord & { preference?: JsonObject })[];
   nextCursor: string | null;
 }
 
@@ -328,6 +330,8 @@ export interface SearchStageTimings {
 }
 
 export interface SearchResponse {
+  /** Internal retrieval order before result pruning. Not part of the MCP payload. */
+  rankedPreferenceIds?: string[];
   temporal?: SearchTemporalContext;
   query: string;
   mode: string;

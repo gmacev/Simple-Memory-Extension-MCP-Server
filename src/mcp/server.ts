@@ -9,7 +9,6 @@ import {
 import type { MemoryService } from '../application/memory-service.js';
 import { MemoryIdentityConflictError } from '../domain/errors.js';
 import type {
-  FeedbackSummary,
   JsonObject,
   JsonValue,
   MemoryCreateInput,
@@ -30,6 +29,10 @@ import { SIMPLE_MEMORY_VERSION } from '../version.js';
 import { evidenceWindow, matchedEvidenceWindow } from './evidence-window.js';
 import { type MemoryInputArguments, toolInputSchemas } from './input-schemas.js';
 import { toolOutputSchemas } from './output-schemas.js';
+
+const preferenceFormat =
+  'For user-preference use content {rule, appliesTo, scope, exceptions, evidence}. Use a string rule and an appliesTo array of 1–3 short action phrases (max 56 characters each), most useful first. Keep instructions and private details out of topic labels.';
+
 export const mcpToolAccessLevels = {
   space_create: 'manage',
   space_list: 'read',
@@ -150,8 +153,19 @@ function revisionPayload(
   return payload;
 }
 
-function feedbackSummaryPayload(summary: FeedbackSummary, compact = false): JsonObject {
+function addReiterationCount(
+  payload: JsonObject,
+  memory: Pick<MemorySummaryRecord, 'revision' | 'feedbackSummary'>,
+): void {
+  if (memory.revision.kind === 'user-preference' && memory.feedbackSummary.reiterationCount > 0) {
+    payload.reiterationCount = memory.feedbackSummary.reiterationCount;
+  }
+}
+
+function feedbackSummaryPayload(memory: MemoryRecord, compact = false): JsonObject {
+  const summary = memory.feedbackSummary;
   const payload: JsonObject = { feedbackStatus: summary.feedbackStatus };
+  addReiterationCount(payload, memory);
   if (!compact) payload.revisionId = summary.revisionId;
   if (!compact || summary.contentEventCount > 0) {
     payload.contentEventCount = summary.contentEventCount;
@@ -167,8 +181,9 @@ function feedbackSummaryPayload(summary: FeedbackSummary, compact = false): Json
 
 function addCompactFeedbackStatus(
   payload: JsonObject,
-  memory: Pick<MemoryRecord, 'feedbackSummary'>,
+  memory: Pick<MemorySummaryRecord, 'revision' | 'feedbackSummary'>,
 ): void {
+  addReiterationCount(payload, memory);
   if (memory.feedbackSummary.feedbackStatus !== 'unreviewed') {
     payload.feedbackStatus = memory.feedbackSummary.feedbackStatus;
   }
@@ -182,7 +197,7 @@ function memoryDetail(memory: MemoryRecord, compact = false): JsonObject {
     createdAt: memory.createdAt,
     updatedAt: memory.updatedAt,
     revision: revisionPayload(memory.revision, true, compact),
-    feedbackSummary: feedbackSummaryPayload(memory.feedbackSummary, compact),
+    feedbackSummary: feedbackSummaryPayload(memory, compact),
   };
   if (!compact || memory.currentRevisionId !== memory.revision.id) {
     payload.currentRevisionId = memory.currentRevisionId;
@@ -373,7 +388,7 @@ function compactExcerpt(excerpt: string, memory: MemorySearchRecord): string {
 function compactSearch(
   response: SearchResponse,
   options: { explain: boolean; includeEvidence: boolean; includeSourceMetadata: boolean },
-): JsonValue {
+): JsonObject {
   const payload: JsonObject = {
     results: response.results.map(({ memory, excerpt, segmentPath, passageRef, score }) => {
       const item: JsonObject = {
@@ -404,9 +419,7 @@ function compactSearch(
       if (memory.revision.validTo !== null) item.validTo = memory.revision.validTo;
       if (memory.revision.reviewAfter !== null) item.reviewAfter = memory.revision.reviewAfter;
       if (isReviewDue(memory.revision.reviewAfter)) item.reviewDue = true;
-      if (memory.feedbackSummary.feedbackStatus !== 'unreviewed') {
-        item.feedbackStatus = memory.feedbackSummary.feedbackStatus;
-      }
+      addCompactFeedbackStatus(item, memory);
       if (memory.revision.sources.length > 0) {
         item.sources = memory.revision.sources.map((source) =>
           compactSourcePayload(source, options.includeSourceMetadata, memory.revision.observedAt),
@@ -423,7 +436,7 @@ function compactSearch(
     payload.timingMs = response.timingMs;
     if (response.stageTimings) payload.stageTimings = asJson(response.stageTimings);
   }
-  return asJson(payload);
+  return payload;
 }
 
 const historyCursorSchema = compileSchema(
@@ -616,8 +629,7 @@ export function buildMcpServer(
     'memory_create',
     {
       title: 'Create memory',
-      description:
-        'Store a new memory. A logicalKey is unique and immutable within its space. Reuse idempotencyKey for retries. Semantic indexing runs in the background unless waitForIndex is true.',
+      description: `Store a new memory. Before saving a preference, search its space for equivalent rules. Reuse the canonical rule, revise changes, or record reminders via memory_feedback. Use memory_merge for confirmed duplicates. ${preferenceFormat} A logicalKey is unique and immutable within its space. Reuse idempotencyKey for retries. Semantic indexing runs in the background unless waitForIndex is true.`,
       inputSchema: toolInputSchemas.memory_create,
       outputSchema: toolOutputSchemas.memory_create,
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
@@ -651,8 +663,7 @@ export function buildMcpServer(
     'memory_revise',
     {
       title: 'Revise memory',
-      description:
-        'Replace a memory with a complete new revision. Pass expectedRevisionId to prevent stale writes. Omitted revision fields are cleared. Semantic indexing runs in the background unless waitForIndex is true.',
+      description: `Replace a memory with a complete new revision. For repeated corrections to behavior under an unchanged preference, use memory_feedback instead. ${preferenceFormat} Pass expectedRevisionId to prevent stale writes. Omitted revision fields are cleared. Semantic indexing runs in the background unless waitForIndex is true.`,
       inputSchema: toolInputSchemas.memory_revise,
       outputSchema: toolOutputSchemas.memory_revise,
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
@@ -675,7 +686,7 @@ export function buildMcpServer(
     {
       title: 'Merge duplicate memories',
       description:
-        'Archive and redirect confirmed duplicates. Revise the canonical memory separately to combine content.',
+        'Archive and redirect confirmed same-space duplicates. Read both first. Merge preferences only when rule, scope and exceptions agree. Preserve unique details on the canonical record before merging. Feedback stays with its original revision.',
       inputSchema: toolInputSchemas.memory_merge,
       outputSchema: toolOutputSchemas.memory_merge,
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
@@ -800,7 +811,7 @@ export function buildMcpServer(
     {
       title: 'List memories',
       description:
-        'Browse compact memory summaries with filters and pagination. Defaults to active memories.',
+        'Browse compact summaries. For applicable rules pass spaceId and exact preferenceTopics from search together. Read item.preference with scope and exceptions. Defaults to active memories.',
       inputSchema: toolInputSchemas.memory_list,
       outputSchema: toolOutputSchemas.memory_list,
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
@@ -808,11 +819,20 @@ export function buildMcpServer(
     async (args) => {
       if (args.spaceId) requireActiveSpace(context, args.spaceId, 'read');
       const authorizedSpaceIds = args.spaceId ? undefined : authorization.spaceIds(context, 'read');
+      if (
+        args.preferenceTopics &&
+        (!args.spaceId ||
+          (args.kind && args.kind !== 'user-preference') ||
+          args.state === 'archived')
+      ) {
+        throw new Error('preferenceTopics requires one spaceId and active user preferences.');
+      }
       const filters = {
         ...(args.spaceId ? { spaceId: args.spaceId } : {}),
         ...(authorizedSpaceIds !== undefined ? { spaceIds: authorizedSpaceIds } : {}),
         ...(args.state ? { state: args.state } : {}),
         ...(args.kind ? { kind: args.kind } : {}),
+        ...(args.preferenceTopics ? { preferenceTopics: args.preferenceTopics } : {}),
         ...(args.tags ? { tags: args.tags } : {}),
         ...(args.feedbackStatus ? { feedbackStatus: args.feedbackStatus } : {}),
         ...(args.limit ? { limit: args.limit } : {}),
@@ -820,7 +840,11 @@ export function buildMcpServer(
       };
       const page = service.listMemories(filters);
       return result({
-        items: page.items.map((memory) => memorySummary(memory, { includeState: false })),
+        items: page.items.map((memory) => {
+          const item = memorySummary(memory, { includeState: false });
+          if (memory.preference) item.preference = memory.preference;
+          return item;
+        }),
         ...(page.nextCursor ? { nextCursor: page.nextCursor } : {}),
       });
     },
@@ -831,7 +855,7 @@ export function buildMcpServer(
     {
       title: 'Search memories',
       description:
-        'Search memories by text, meaning, or time. For a known label, error message, or quotation, use mode "phrase" to find the literal wording in original memory content. For routine recall, pass known spaceIds and use topK 3–5. Verify facts in excerpts or with memory_get.',
+        'Search memories by text, meaning, or time. For missing applicable rules pass matching preferenceTopics together to memory_list in that space. preferenceCount is the eligible space total. reiterationCount reports explicit reminders for this revision, not priority. For a known label, error message, or quotation, use mode "phrase" to find the literal wording in original memory content. For routine recall, pass known spaceIds and use topK 3–5. Verify facts in excerpts or with memory_get.',
       inputSchema: toolInputSchemas.memory_search,
       outputSchema: toolOutputSchemas.memory_search,
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
@@ -868,13 +892,45 @@ export function buildMcpServer(
         ...(args.includeMatch ? { includeMatch: true } : {}),
       };
       const response = await service.search(searchOptions);
-      return result(
-        compactSearch(response, {
-          explain: args.explain ?? false,
-          includeEvidence: args.includeEvidence ?? false,
-          includeSourceMetadata: args.includeSourceMetadata ?? false,
-        }),
-      );
+      const payload = compactSearch(response, {
+        explain: args.explain ?? false,
+        includeEvidence: args.includeEvidence ?? false,
+        includeSourceMetadata: args.includeSourceMetadata ?? false,
+      });
+      const spaceId = requestedSpaceIds?.length === 1 ? requestedSpaceIds[0] : undefined;
+      const preferencesOnly = args.kinds?.length === 1 && args.kinds[0] === 'user-preference';
+      if (
+        spaceId &&
+        (preferencesOnly || (!args.kinds && spaceId !== 'default')) &&
+        !response.temporal &&
+        !args.atTime &&
+        !args.validAt &&
+        !args.timeWindows &&
+        !args.states &&
+        !args.tags &&
+        args.minConfidence === undefined &&
+        args.minSalience === undefined &&
+        args.mode !== 'phrase' &&
+        !args.explain &&
+        !args.includeEvidence &&
+        !args.includeSourceMetadata &&
+        !args.includeMatch
+      ) {
+        const shown = response.results
+          .filter(
+            ({ memory }) =>
+              memory.revision.kind === 'user-preference' && memory.spaceId === spaceId,
+          )
+          .map(({ memory }) => memory.id);
+        const index = service.preferenceIndex(
+          spaceId,
+          shown,
+          preferencesOnly ? undefined : (response.rankedPreferenceIds ?? []),
+        );
+        if (index.count > shown.length) payload.preferenceCount = index.count;
+        if (index.topics.length) payload.preferenceTopics = index.topics;
+      }
+      return result(payload);
     },
   );
 
@@ -1033,7 +1089,7 @@ export function buildMcpServer(
     {
       title: 'Record memory feedback',
       description:
-        'Record feedback on memory content or retrieval. Retrieval requires revisionId and query. For content feedback, omit query and use memory_revise to correct the record.',
+        'Record feedback. When the user repeats an unchanged preference after a miss, find the canonical rule and record once on its current revisionId with scope "content", signal "correct", actorType "user", metadata {"reiterated":true}. Use a distinct idempotencyKey per reminder and reuse it for retries. Skip ordinary mentions and one-off exceptions. Revise changed rules instead. Omit query for content. Retrieval requires revisionId and query.',
       inputSchema: toolInputSchemas.memory_feedback,
       outputSchema: toolOutputSchemas.memory_feedback,
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },

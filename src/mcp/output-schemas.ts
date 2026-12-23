@@ -131,6 +131,11 @@ const mutationAcknowledgementOutputSchema = compileSchema(
       revisionId: uuidSchema,
       indexStatus: indexStatusSchema,
       recordedAt: isoDateTimeSchema,
+      relatedPreferences: z
+        .array(z.object({ id: uuidSchema, title: z.string(), preview: z.string() }).strict())
+        .max(2)
+        .optional(),
+      reviewHint: z.string().optional(),
       logicalKey: z.string().optional(),
     })
     .strict(),

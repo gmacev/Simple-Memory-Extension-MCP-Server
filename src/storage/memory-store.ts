@@ -126,7 +126,7 @@ interface MemoryIdentityInfo {
   mergedMemoryCount: number;
 }
 
-function embeddingProfileId(input: EmbeddingIndexProfile): string {
+export function embeddingProfileId(input: EmbeddingIndexProfile): string {
   return createHash('sha256')
     .update(
       stableStringify({

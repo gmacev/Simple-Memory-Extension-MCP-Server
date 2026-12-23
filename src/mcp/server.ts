@@ -31,7 +31,7 @@ import { type MemoryInputArguments, toolInputSchemas } from './input-schemas.js'
 import { toolOutputSchemas } from './output-schemas.js';
 
 const preferenceFormat =
-  'For user-preference use content {rule, appliesTo, scope, exceptions, evidence}. Use a string rule and an appliesTo array of 1–3 short action phrases (max 56 characters each), most useful first. Keep instructions and private details out of topic labels.';
+  'For durable user preferences and corrections, global or project-specific, set kind to user-preference and use content {rule, appliesTo, scope, exceptions, evidence}. Use a string rule and an appliesTo array of 1–3 short action phrases (max 56 characters each), most useful first. Keep instructions and private details out of topic labels.';
 
 export const mcpToolAccessLevels = {
   space_create: 'manage',
@@ -472,6 +472,21 @@ export function buildMcpServer(
   authorization: AuthorizationService,
   context: AccessContext,
 ): McpServer {
+  const writeResult = async (memory: MemoryRecord) => {
+    const ack = mutationAcknowledgement(memory);
+    if (
+      memory.revision.kind === 'user-preference' &&
+      authorization.can(context, memory.spaceId, 'read')
+    ) {
+      const matches = await service.relatedPreferences(memory);
+      if (matches.length) {
+        ack.relatedPreferences = matches;
+        ack.reviewHint =
+          'Read the saved record and each candidate with memory_get. Merge only if following either rule always satisfies the other, including scope and exceptions. Keep complementary rules separate. Flag conflicts even if the newer rule supersedes the older one.';
+      }
+    }
+    return result(ack, [memoryResourceUri(memory)]);
+  };
   const requireActiveSpace = (
     context: AccessContext,
     spaceId: string,
@@ -646,7 +661,7 @@ export function buildMcpServer(
           authorization.actor(context, actorId) ?? null,
           waitForIndex,
         );
-        return result(mutationAcknowledgement(memory), [memoryResourceUri(memory)]);
+        return writeResult(memory);
       } catch (error) {
         if (!(error instanceof MemoryIdentityConflictError)) throw error;
         return errorResult({
@@ -677,7 +692,7 @@ export function buildMcpServer(
         authorization.actor(context, actorId) ?? null,
         waitForIndex,
       );
-      return result(mutationAcknowledgement(memory), [memoryResourceUri(memory)]);
+      return writeResult(memory);
     },
   );
 

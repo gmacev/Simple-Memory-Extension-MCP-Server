@@ -27,6 +27,8 @@ import {
 } from '../storage/memory-store.js';
 import { compileSchema } from '../validation.js';
 
+import { preferenceSuggestions } from './preference-suggestions.js';
+
 const traversalCursorSchema = compileSchema(
   z.object({
     offset: z.number().int().min(1).max(10_000),
@@ -254,6 +256,30 @@ export class MemoryService {
     options: Parameters<MemoryStore['getHistoryPage']>[1],
   ): ReturnType<MemoryStore['getHistoryPage']> {
     return this.store.getHistoryPage(memoryId, options);
+  }
+
+  public async relatedPreferences(memory: MemoryRecord) {
+    if (
+      memory.revision.kind !== 'user-preference' ||
+      memory.state !== 'active' ||
+      !this.config.modelsEnabled ||
+      !this.store.vectorAvailable ||
+      (this.modelRuntime && this.modelRuntime.status !== 'ready')
+    )
+      return [];
+    // A committed write must still succeed if optional review is slow or unavailable.
+    const controller = new AbortController();
+    try {
+      return await Promise.race([
+        preferenceSuggestions(memory, this.store, this.models, controller.signal),
+        timers.setTimeout(1500, [], { signal: controller.signal }),
+      ]);
+    } catch {
+      this.logger.warn('Preference suggestions unavailable', { memoryId: memory.id });
+      return [];
+    } finally {
+      controller.abort();
+    }
   }
 
   public preferenceIndex(spaceId: string, shown: string[], rankedIds?: string[]) {

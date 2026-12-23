@@ -4,7 +4,7 @@ Local, persistent memory for MCP agents. Store and recall facts, decisions, and 
 
 ## Installation
 
-Use Node.js 22.16 or later in the 22.x series, or Node.js 24 and newer. Simple Memory uses Node's built-in SQLite with FTS5, so switching between supported Node versions requires no native module rebuild. Configure your MCP client below.
+Use Node.js 22.16 or later in the 22.x series, or Node.js 24 and newer. Configure your MCP client below.
 
 The first launch needs internet access to set up private Python and download the models. Text search works while the models load.
 
@@ -36,18 +36,24 @@ Restart Codex to load the server.
 <details>
 <summary>Claude Code</summary>
 
-Run:
-
 ```bash
-claude mcp add --scope user simple-memory -- npx --yes --prefer-online simple-memory-extension-mcp-server@latest
+claude mcp add --scope user --transport stdio simple-memory -- npx --yes --prefer-online simple-memory-extension-mcp-server@latest
+claude mcp list
 ```
 
 </details>
 
 <details>
-<summary>Cursor</summary>
+<summary>Grok Build (formerly Cursor)</summary>
 
-Add this to `~/.cursor/mcp.json`:
+**Grok CLI**
+
+```bash
+grok mcp add simple-memory -- npx --yes --prefer-online simple-memory-extension-mcp-server@latest
+grok mcp list
+```
+
+**Grok Build desktop** uses [separate MCP settings](https://docs.grok.com/build/agents-window/mcp). Add the `simple-memory` entry under `mcpServers` in `~/.cursor/mcp.json`. Keep any existing servers.
 
 ```json
 {
@@ -63,46 +69,80 @@ Add this to `~/.cursor/mcp.json`:
 </details>
 
 <details>
-<summary>GitHub Copilot CLI</summary>
-
-Run:
+<summary>GitHub Copilot CLI and VS Code</summary>
 
 ```bash
 copilot mcp add simple-memory -- npx --yes --prefer-online simple-memory-extension-mcp-server@latest
 ```
 
+The [Copilot harness in VS Code](https://code.visualstudio.com/docs/agents/reference/mcp-configuration) discovers Copilot CLI servers by default. If you use the legacy Local harness, register directly in VS Code instead.
+
+```bash
+code --add-mcp '{"name":"simple-memory","command":"npx","args":["--yes","--prefer-online","simple-memory-extension-mcp-server@latest"]}'
+```
+
 </details>
 
 <details>
-<summary>Antigravity (Google)</summary>
+<summary>Google Antigravity</summary>
 
-Add this to `~/.gemini/config/mcp_config.json`:
+The app and CLI share the global MCP configuration. Run this once with the Antigravity CLI.
 
-```json
-{
-  "mcpServers": {
-    "simple-memory": {
-      "command": "npx",
-      "args": ["--yes", "--prefer-online", "simple-memory-extension-mcp-server@latest"]
-    }
-  }
-}
+```bash
+agy mcp add simple-memory -- npx --yes --prefer-online simple-memory-extension-mcp-server@latest
 ```
+
+</details>
+
+<details>
+<summary>OpenClaw</summary>
+
+Run on the machine that hosts your OpenClaw gateway.
+
+```bash
+openclaw mcp add simple-memory --command npx --arg=--yes --arg=--prefer-online --arg=simple-memory-extension-mcp-server@latest
+openclaw mcp doctor simple-memory --probe
+```
+
+</details>
+
+<details>
+<summary>Hermes Agent</summary>
+
+```bash
+hermes mcp add simple-memory --command npx --args --yes --prefer-online simple-memory-extension-mcp-server@latest
+```
+
+</details>
+
+<details>
+<summary>T3 Code</summary>
+
+In [Settings → Tools](https://github.com/pingdotgg/t3code/blob/main/docs/user/tools.md), add a shared command server for your environment.
+
+- Name: `simple-memory`
+- Command: `npx`
+- Arguments, in order: `--yes`, `--prefer-online`, `simple-memory-extension-mcp-server@latest`
+
+Start a new session with a supported agent. Skip this step if the agent already has Simple Memory configured.
 
 </details>
 
 ## Make your agent use memory
 
-Add the suggested instructions to your client's persistent instructions so it uses memory across sessions.
+Append the suggested instructions to your client's global instructions for all projects, or to the project or workspace file for a narrower scope.
 
-| Client | Where to put it |
-| --- | --- |
-| Codex | `~/.codex/AGENTS.md` globally; repository `AGENTS.md` for one project |
-| Claude Code | `~/.claude/CLAUDE.md` globally; repository `CLAUDE.md` for one project |
-| Cursor | **User Rules** for global use; repository `AGENTS.md` for one project |
-| GitHub Copilot CLI | `~/.copilot/copilot-instructions.md`; repository `AGENTS.md` for one project |
-| Antigravity (Google) | `~/.gemini/GEMINI.md`; workspace `AGENTS.md` for one project |
-| Other MCP clients | The client's persistent or global custom instructions |
+| Client | Global instructions | Project or workspace instructions |
+| --- | --- | --- |
+| [Codex](https://developers.openai.com/codex/guides/agents-md) | `~/.codex/AGENTS.md` | `AGENTS.md` |
+| [Claude Code](https://code.claude.com/docs/en/memory) | `~/.claude/CLAUDE.md` | `CLAUDE.md` |
+| Grok Build | [Desktop](https://docs.grok.com/build/agents-window/rules) **Customize → Rules → User Rules** or [CLI](https://docs.grok.com/build/features/project-rules) `~/.grok/AGENTS.md` | `AGENTS.md` |
+| [GitHub Copilot CLI](https://docs.github.com/en/copilot/how-tos/copilot-cli/customize-copilot/add-custom-instructions) and [VS Code (Copilot harness)](https://code.visualstudio.com/docs/agents/reference/custom-instructions-reference) | `~/.copilot/copilot-instructions.md` | `.github/copilot-instructions.md` or `AGENTS.md` |
+| [Google Antigravity](https://antigravity.google/docs/rules/?tab=ide) | `~/.gemini/AGENTS.md` or `~/.gemini/GEMINI.md` | `AGENTS.md` or `GEMINI.md` |
+| [OpenClaw](https://docs.openclaw.ai/concepts/agent-workspace) | — | `AGENTS.md` in the agent's workspace (default `~/.openclaw/workspace/AGENTS.md`) |
+| [Hermes Agent](https://hermesagent.com/docs/user-guide/features/context-files) | Append to `~/.hermes/SOUL.md` | `.hermes.md` or `HERMES.md` takes precedence over `AGENTS.override.md`, then `AGENTS.md` |
+| T3 Code | Use the selected agent's global instructions | Use the selected agent's project file |
+| Other MCP clients | Client's persistent instructions | Client's project instructions |
 
 <details>
 <summary>Suggested agent instructions</summary>

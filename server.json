@@ -1,0 +1,22 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.gmacev/simple-memory-extension-mcp-server",
+  "title": "Simple Memory",
+  "description": "A local-first, generic persistent memory layer for MCP agents",
+  "repository": {
+    "url": "https://github.com/gmacev/Simple-Memory-Extension-MCP-Server",
+    "source": "github"
+  },
+  "version": "3.19.1",
+  "packages": [
+    {
+      "registryType": "npm",
+      "registryBaseUrl": "https://registry.npmjs.org",
+      "identifier": "simple-memory-extension-mcp-server",
+      "version": "3.19.1",
+      "transport": {
+        "type": "stdio"
+      }
+    }
+  ]
+}

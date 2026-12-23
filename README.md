@@ -15,16 +15,8 @@ Restart your MCP client to pick up npm updates. Simple Memory backs up the datab
 <details>
 <summary>Codex</summary>
 
-Run on macOS or Linux:
-
 ```bash
 codex mcp add simple-memory -- npx --yes --prefer-online simple-memory-extension-mcp-server@latest
-```
-
-On Windows, run:
-
-```powershell
-codex mcp add simple-memory -- npx.cmd --yes --prefer-online simple-memory-extension-mcp-server@latest
 ```
 
 Verify registration with `codex mcp list`. If the first startup times out, set `startup_timeout_sec = 120` in the generated `[mcp_servers.simple-memory]` section of `~/.codex/config.toml`.

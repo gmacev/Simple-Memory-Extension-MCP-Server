@@ -204,9 +204,11 @@ function dbValue(sql, ...bindings) {
 try {
   const pack = packPackage();
   const files = pack.files.map((file) => file.path);
+  const localeData = 'retrieval/locale-date-data.json';
   for (const file of [
     'dist/index.js',
     'dist/cli.js',
+    `dist/${localeData}`,
     'python/.python-version',
     'python/bootstrap_runtime.py',
     'python/uv-wheels.json',
@@ -219,6 +221,15 @@ try {
     !files.some((file) => /(?:^|\/)(?:\.venv|__pycache__|\.env|tests)(?:\/|$)/u.test(file)),
   );
   const tarball = path.join(temp, pack.filename);
+  for (const file of files) {
+    assert.doesNotMatch(file, /\.(?:map|d\.ts)$/u);
+  }
+  const readPacked = (file) =>
+    execFileSync('tar', ['-xOzf', tarball, `package/${file}`], { encoding: 'utf8' });
+  const manifest = JSON.parse(readPacked('package.json'));
+  assert.equal(manifest.types, undefined);
+  const source = JSON.parse(await readFile(`src/${localeData}`, 'utf8'));
+  assert.equal(readPacked(`dist/${localeData}`), JSON.stringify(source));
   const upgrade = await stageUpgrade(pack);
   const distribution = await startRegistry(pack, upgrade);
   // Start both against the same empty database and npm cache. Track opened

@@ -7,13 +7,13 @@
     "url": "https://github.com/gmacev/Simple-Memory-Extension-MCP-Server",
     "source": "github"
   },
-  "version": "3.19.1",
+  "version": "3.19.2",
   "packages": [
     {
       "registryType": "npm",
       "registryBaseUrl": "https://registry.npmjs.org",
       "identifier": "simple-memory-extension-mcp-server",
-      "version": "3.19.1",
+      "version": "3.19.2",
       "transport": {
         "type": "stdio"
       }

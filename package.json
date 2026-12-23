@@ -1,7 +1,7 @@
 {
   "name": "simple-memory-extension-mcp-server",
   "mcpName": "io.github.gmacev/simple-memory-extension-mcp-server",
-  "version": "3.19.1",
+  "version": "3.19.2",
   "description": "A local-first, generic persistent memory layer for MCP agents",
   "repository": {
     "type": "git",
@@ -16,7 +16,6 @@
   },
   "type": "module",
   "main": "dist/index.js",
-  "types": "dist/index.d.ts",
   "bin": {
     "simple-memory-extension-mcp-server": "dist/index.js",
     "simple-memory": "dist/index.js",
@@ -40,7 +39,7 @@
     "version": "node scripts/sync-version.mjs --write",
     "build": "tsc -p tsconfig.json",
     "clean": "node --input-type=module -e \"import { rmSync } from 'node:fs'; rmSync('dist', { recursive: true, force: true })\"",
-    "prepack": "npm run clean && npm run build",
+    "prepack": "npm run clean && tsc -p tsconfig.release.json && node scripts/compact-locale-data.mjs",
     "check": "tsc -p tsconfig.json --noEmit",
     "dev": "tsx src/index.ts",
     "start": "node dist/index.js",

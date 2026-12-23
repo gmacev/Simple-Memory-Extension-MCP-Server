@@ -45,6 +45,24 @@ jobs:
       MCP_PUBLISHER_VERSION: v1.8.41
     steps:
       - uses: actions/checkout@v6
+      - name: Wait for published npm package
+        timeout-minutes: 16
+        run: |
+          set -euo pipefail
+          package=$(jq -r '.name' package.json)
+          version=$(jq -r '.version' package.json)
+          name=$(jq -r '.mcpName' package.json)
+          for attempt in {1..31}; do
+            if curl --fail --silent --show-error --max-time 10 "https://registry.npmjs.org/$package/$version" | jq -e --arg version "$version" --arg name "$name" '.version == $version and .mcpName == $name' > /dev/null; then
+              echo "npm package $package@$version is visible with matching MCP identity"
+              exit 0
+            fi
+            if [[ "$attempt" == 31 ]]; then break; fi
+            echo "Waiting for npm propagation ($attempt/30)"
+            sleep 30
+          done
+          echo "npm version $package@$version did not become visible with the expected MCP identity" >&2
+          exit 1
       - name: Install cosign
         uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
       - name: Download and verify MCP publisher

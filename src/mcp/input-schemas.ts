@@ -56,6 +56,9 @@ const memoryInputSchema = z.object({
 
 export type MemoryInputArguments = z.output<typeof memoryInputSchema>;
 
+const revisionHint =
+  'Use revision.id from memory_get or revisionId from memory_search. Read latest after conflicts or historical reads.';
+
 export const toolInputSchemas = {
   space_create: z.object({
     id: z.string().min(1).max(200).optional(),
@@ -83,7 +86,11 @@ export const toolInputSchemas = {
   memory_revise: memoryInputSchema.extend({
     waitForIndex: z.boolean().optional(),
     memoryId: z.string().uuid(),
-    expectedRevisionId: z.string().uuid(),
+    expectedRevisionId: z
+      .string({ error: revisionHint })
+      .uuid({ error: revisionHint })
+      .describe('Current memory_get revision.id or memory_search revisionId.'),
+    mode: z.enum(['preserve', 'replace']).optional(),
     actorId: actorIdSchema.optional(),
   }),
   memory_merge: z.object({

@@ -64,6 +64,10 @@ export interface MemoryInput {
   idempotencyKey?: string;
 }
 
+export interface MemoryReviseInput extends MemoryInput {
+  mode?: 'preserve' | 'replace';
+}
+
 export interface MemoryCreateInput extends MemoryInput {
   logicalKey?: string;
 }

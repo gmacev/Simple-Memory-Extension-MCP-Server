@@ -678,16 +678,16 @@ export function buildMcpServer(
     'memory_revise',
     {
       title: 'Revise memory',
-      description: `Replace a memory with a complete new revision. For repeated corrections to behavior under an unchanged preference, use memory_feedback instead. ${preferenceFormat} Pass expectedRevisionId to prevent stale writes. Omitted revision fields are cleared. Semantic indexing runs in the background unless waitForIndex is true.`,
+      description: `Send full content. Omitted populated fields require mode "preserve" (keep) or "replace" (clear). Supplied fields replace whole values. For unchanged preferences use memory_feedback. ${preferenceFormat} Indexing is async unless waitForIndex is true.`,
       inputSchema: toolInputSchemas.memory_revise,
       outputSchema: toolOutputSchemas.memory_revise,
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
     },
-    async ({ memoryId, expectedRevisionId, actorId, waitForIndex, ...args }) => {
+    async ({ memoryId, expectedRevisionId, actorId, waitForIndex, mode, ...args }) => {
       requireMemory(context, memoryId, 'write');
       const memory = await service.reviseMemory(
         memoryId,
-        toMemoryInput(args),
+        { ...toMemoryInput(args), ...(mode && { mode }) },
         expectedRevisionId,
         authorization.actor(context, actorId) ?? null,
         waitForIndex,

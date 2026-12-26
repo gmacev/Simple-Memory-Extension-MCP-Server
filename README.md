@@ -208,7 +208,7 @@ HTTP deployments expose `/healthz` and `/readyz`. Run `npm run verify` to check 
 | `space_delete` | Reversibly hide a complete space and everything it contains. |
 | `space_restore` | Restore a soft-deleted space with all preserved data. |
 | `memory_create` | Store a new memory. |
-| `memory_revise` | Add a new immutable revision. |
+| `memory_revise` | Add an immutable revision. Use `mode` to preserve or clear omitted fields. |
 | `memory_merge` | Redirect confirmed duplicates to one canonical memory while preserving them. |
 | `memory_get` | Read a current or historical memory. |
 | `memory_read_evidence` | Read a bounded excerpt from a field of a specific memory revision. |
@@ -225,6 +225,16 @@ HTTP deployments expose `/healthz` and `/readyz`. Run `npm run verify` to check 
 | `memory_feedback` | Record standardized content or query-specific retrieval feedback for a revision. |
 | `memory_feedback_list` | Read compact or detailed feedback history. |
 | `memory_status` | Inspect storage, indexing, and model health. |
+
+### Revising memories in v4
+
+Check that the connected server advertises `mode` before using it. A v3 server can silently ignore `mode: "preserve"` and clear omitted fields.
+
+Send complete `content` and use the latest `memory_get` result’s `revision.id` or a current search result’s `revisionId` as `expectedRevisionId`. After a conflict or historical read, fetch the latest record and reconcile changes before retrying.
+
+- `mode: "preserve"` keeps omitted revision fields, including sources, confidence and dates. Check that they still apply. Supplied fields replace whole values, including objects and arrays.
+- `mode: "replace"` clears omitted fields, matching v3 behavior. Use it when intentionally discarding old information.
+- Without a mode, writes that would drop populated fields are rejected with their names. Other writes still work unchanged.
 
 ### When a write becomes searchable
 

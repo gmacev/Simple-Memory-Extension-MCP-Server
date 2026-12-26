@@ -5,10 +5,10 @@ import type { AppConfig } from '../config.js';
 import type {
   JsonObject,
   MemoryCreateInput,
-  MemoryInput,
   MemoryLinkDirection,
   MemoryListFilters,
   MemoryRecord,
+  MemoryReviseInput,
   MemoryTraversalEntry,
   MemoryTraversalOptions,
   MemoryTraversalPage,
@@ -198,7 +198,7 @@ export class MemoryService {
 
   public async reviseMemory(
     memoryId: string,
-    input: MemoryInput,
+    input: MemoryReviseInput,
     expectedRevisionId: string,
     actor: string | null = null,
     waitForIndex = false,

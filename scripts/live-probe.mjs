@@ -538,6 +538,7 @@ async function run() {
   const revised = await call(client, 'memory_revise', {
     memoryId: lease.id,
     expectedRevisionId: lease.revisionId,
+    mode: 'replace',
     spaceId: 'live-probe',
     title: 'Warehouse lease renewal',
     kind: 'agreement',

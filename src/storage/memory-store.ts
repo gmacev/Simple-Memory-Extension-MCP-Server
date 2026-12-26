@@ -28,6 +28,7 @@ import type {
   MemoryMergeInput,
   MemoryMergeResult,
   MemoryRecord,
+  MemoryReviseInput,
   MemoryRevision,
   MemorySearchRecord,
   MemorySearchRevision,
@@ -343,6 +344,45 @@ function feedbackStatusForSignal(signal: ContentFeedbackSignal): FeedbackStatus 
   if (signal === 'verified') return 'verified';
   if (signal === 'correct') return 'supported';
   return 'needs-review';
+}
+
+// Only user-authored revision fields may carry forward. Never copy identity,
+// actor, feedback, or derived projections from a previous revision.
+function resolveRevision(previous: MemoryRevision, request: MemoryReviseInput): MemoryInput {
+  const { mode, ...input } = request;
+  if (mode === 'replace') return input;
+  const omitted: string[] = [];
+  for (const key of [
+    'title',
+    'kind',
+    'tags',
+    'metadata',
+    'sources',
+    'salience',
+    'confidence',
+    'observedAt',
+    'validFrom',
+    'validTo',
+    'expiresAt',
+    'reviewAfter',
+  ] as const) {
+    const value = previous[key];
+    if (input[key] !== undefined || value === null) continue;
+    if (
+      Array.isArray(value)
+        ? value.length === 0
+        : typeof value === 'object' && Object.keys(value).length === 0
+    )
+      continue;
+    if (mode === 'preserve') Object.assign(input, { [key]: value });
+    else omitted.push(key);
+  }
+  if (omitted.length) {
+    throw new Error(
+      `Omitted fields: ${omitted.join(', ')}. Set mode to "preserve" to keep them or "replace" to clear them.`,
+    );
+  }
+  return input;
 }
 
 function canonicalRevisionPayload(
@@ -869,7 +909,7 @@ export class MemoryStore {
 
   public reviseMemory(
     memoryId: string,
-    input: MemoryInput,
+    request: MemoryReviseInput,
     expectedRevisionId: string,
     actor: string | null = null,
   ): MemoryRecord {
@@ -880,15 +920,16 @@ export class MemoryStore {
       );
     }
     if (current.state === 'deleted') throw new Error('Deleted memories cannot be revised');
-    if (input.spaceId && input.spaceId !== current.spaceId) {
+    if (request.spaceId && request.spaceId !== current.spaceId) {
       throw new Error('A memory revision cannot move between spaces');
     }
-    assertTemporalRange(input.validFrom, input.validTo);
     if (current.currentRevisionId !== expectedRevisionId) {
       throw new Error(
         `Revision conflict: expected ${expectedRevisionId}, current is ${current.currentRevisionId}`,
       );
     }
+    const input = resolveRevision(current.revision, request);
+    assertTemporalRange(input.validFrom, input.validTo);
     const revisionId = randomUUID();
     const timestamp = now();
     const tags = normalizeTags(input.tags);

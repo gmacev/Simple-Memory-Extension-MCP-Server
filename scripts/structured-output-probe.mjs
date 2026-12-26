@@ -97,6 +97,90 @@ async function call(name, arguments_) {
   return parsedText;
 }
 
+async function probeRevisionModes(spaceId) {
+  const date = '2026-01-01T00:00:00.000Z';
+  const fields = {
+    title: 'Parcel',
+    kind: 'log',
+    tags: ['dock'],
+    metadata: { flag: false },
+    sources: [{ uri: 'urn:log', observedAt: date }],
+    confidence: 0,
+    salience: 0,
+    observedAt: date,
+    validFrom: date,
+    validTo: '2028-01-01T00:00:00.000Z',
+    reviewAfter: '2029-01-01T00:00:00.000Z',
+    expiresAt: '2030-01-01T00:00:00.000Z',
+  };
+  const created = await call('memory_create', { spaceId, ...fields, content: { old: true } });
+  const memoryId = created.id;
+  const read = async () => (await call('memory_get', { memoryId })).revision;
+  const first = await read();
+  assert.equal(first.sources[0].observedAt, undefined);
+  const base = { memoryId, expectedRevisionId: first.id, content: { next: false } };
+  async function rejected(args, pattern) {
+    const response = await client.callTool({ name: 'memory_revise', arguments: args });
+    assert.equal(response.isError, true);
+    assert.match(response.content[0].text, pattern);
+    return response.content[0].text;
+  }
+  assert.match(
+    advertisedTools.get('memory_revise').inputSchema.properties.expectedRevisionId.description,
+    /revision[.]id/,
+  );
+  await rejected(
+    { memoryId, content: 'missing' },
+    /revision[.]id.*memory_get.*revisionId.*memory_search/,
+  );
+  await rejected({ ...base, mode: 'typo' }, /mode/);
+  const reason = await rejected(base, /preserve.*replace/);
+  for (const key of Object.keys(fields)) assert.ok(reason.includes(key), key);
+  await rejected({ ...base, mode: 'preserve', validTo: date }, /validFrom/);
+  assert.deepEqual(await read(), first);
+  const db = new DatabaseSync(path.join(dataRoot, 'memory.db'), { readOnly: true });
+  try {
+    assert.equal(
+      db.prepare('SELECT count(*) AS n FROM memory_revisions WHERE memory_id = ?').get(memoryId).n,
+      1,
+    );
+    assert.equal(
+      db
+        .prepare(
+          'SELECT count(*) AS n FROM index_jobs JOIN memory_revisions ON revision_id = memory_revisions.id WHERE memory_id = ? AND revision_number > 1',
+        )
+        .get(memoryId).n,
+      0,
+    );
+  } finally {
+    db.close();
+  }
+  // Changing observedAt exposes the original source timestamp hidden by compact reads.
+  const observedAt = '2026-02-01T00:00:00.000Z';
+  const next = await call('memory_revise', { ...base, mode: 'preserve', observedAt });
+  const kept = await read();
+  for (const [key, value] of Object.entries({ ...fields, observedAt, content: base.content }))
+    assert.deepEqual(kept[key], value, key);
+  await rejected(base, /Revision conflict/);
+  const third = await call('memory_revise', {
+    ...base,
+    expectedRevisionId: next.revisionId,
+    mode: 'preserve',
+    metadata: { new: true },
+    sources: [],
+    tags: [],
+  });
+  const changed = await read();
+  assert.deepEqual(changed.metadata, { new: true });
+  assert.equal(changed.sources, undefined);
+  assert.equal(changed.tags, undefined);
+  await call('memory_revise', { ...base, expectedRevisionId: third.revisionId, mode: 'replace' });
+  const cleared = await read();
+  for (const key of Object.keys(fields)) assert.equal(cleared[key], undefined, key);
+  await call('memory_revise', { ...base, expectedRevisionId: cleared.id, content: false });
+  assert.equal((await read()).content, false);
+}
+
 try {
   await client.connect(transport);
   const listed = await client.listTools(undefined, { cacheMode: 'refresh' });
@@ -658,7 +742,7 @@ try {
   assert.equal((await lookup(['PR body'])).items.length, 0);
   assert.deepEqual((await recall()).preferenceTopics, ['PR title']);
   await call('memory_revise', {
-    ...pref,
+    mode: 'preserve',
     memoryId: subject.id,
     expectedRevisionId: subject.revisionId,
     content: { ...titleRule, appliesTo: ['release title'] },
@@ -712,6 +796,7 @@ try {
   assert(!(await recall()).preferenceTopics.includes('launch reviews'));
   await call('memory_delete', { memoryId: outside.id });
 
+  await probeRevisionModes(space.id);
   await call('space_delete', { spaceId: space.id });
   await call('space_restore', { spaceId: space.id });
   await call('memory_delete', { memoryId: duplicate.id });

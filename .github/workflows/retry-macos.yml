@@ -1,0 +1,70 @@
+name: Retry unavailable Mac runners
+
+on:
+  workflow_run:
+    workflows: [Verify]
+    types: [completed]
+
+permissions:
+  actions: write
+  checks: read
+  contents: read
+
+jobs:
+  retry:
+    if: >-
+      github.event.workflow_run.path == '.github/workflows/ci.yml' &&
+      github.event.workflow_run.conclusion == 'failure' &&
+      github.event.workflow_run.run_attempt <= 2
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      # This workflow has write access. Never check out the triggering revision.
+      - name: Retry only if every unsuccessful job missed its Mac runner
+        shell: python
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          import json, os, re, subprocess, time
+          from urllib.parse import quote
+
+          with open(os.environ["GITHUB_EVENT_PATH"]) as event:
+              run = json.load(event)["workflow_run"]
+          repo = "repos/" + os.environ["GITHUB_REPOSITORY"]
+          path = f"actions/runs/{run['id']}"
+          attempt = run["run_attempt"]
+
+          def get(endpoint):
+              return json.loads(subprocess.check_output(["gh", "api", f"{repo}/{endpoint}"]))
+
+          def skip(reason):
+              print(reason)
+              raise SystemExit(0)
+
+          jobs = get(f"{path}/attempts/{attempt}/jobs?per_page=100")
+          pending = [j for j in jobs["jobs"] if j["conclusion"] != "success"]
+          if not pending or len(jobs["jobs"]) != jobs["total_count"]:
+              skip("No unsuccessful jobs or incomplete job list.")
+          for job in pending:
+              if (job["conclusion"] != "cancelled" or job["runner_name"] or job["steps"] != []
+                      or not re.fullmatch(r"Verify \(macos-15(?:-intel)?, Node 24\)", job["name"])):
+                  skip("Found a failure outside Mac runner allocation.")
+              check = int(job["check_run_url"].split("/")[-1])
+              annotations = get(f"check-runs/{check}/annotations")
+              if not any("The job was not acquired by Runner of type hosted" in a["message"]
+                         for a in annotations):
+                  skip("Missing hosted runner allocation error.")
+
+          delay = {1: 60, 2: 180}[attempt]
+          print(f"Waiting {delay}s before retrying {len(pending)} Mac job(s).", flush=True)
+          time.sleep(delay)
+          # A stale rerun could cancel newer verification via ci.yml concurrency.
+          branch = quote(run["head_branch"], safe="")
+          recent = get(f"actions/workflows/ci.yml/runs?branch={branch}&per_page=1")
+          if not recent["workflow_runs"] or recent["workflow_runs"][0]["id"] != run["id"]:
+              skip("Branch has newer verification.")
+          current = get(path)
+          if current["run_attempt"] != attempt or current["conclusion"] != "failure":
+              skip("Run already retried or no longer failed.")
+          subprocess.run(["gh", "api", "--method", "POST", f"{repo}/{path}/rerun-failed-jobs"],
+                         check=True)

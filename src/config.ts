@@ -1,7 +1,9 @@
+import { readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { type AccessConfiguration, parseFixedAccess } from './access/authorization.js';
+import { type OAuthOptions, parseGrantMapping } from './access/grants.js';
 
 export const DEFAULT_EMBEDDING_MODEL = 'codefuse-ai/F2LLM-v2-330M';
 export const DEFAULT_EMBEDDING_REVISION = '1b8f03017b9f12220a3ab3a1d0b1fbe441cede93';
@@ -151,7 +153,61 @@ function httpOriginsEnvironment(): string | undefined {
   return configured;
 }
 
-function secureServiceUrl(value: string, name: string): URL {
+function oauthOptions(): OAuthOptions {
+  const setting = (key: string) => process.env[`SIMPLE_MEMORY_OAUTH_${key}`]?.trim();
+  function required(key: string) {
+    const value = setting(key);
+    if (!value) throw new Error(`SIMPLE_MEMORY_OAUTH_${key} is required`);
+    return value;
+  }
+  const verification = setting('VERIFICATION') || 'jwt';
+  const source = setting('GRANT_SOURCE') || 'claim';
+  if (verification !== 'jwt' && verification !== 'introspection')
+    throw new Error('OAUTH_VERIFICATION must be jwt or introspection');
+  if (source !== 'claim' && source !== 'mapping' && source !== 'external')
+    throw new Error('OAUTH_GRANT_SOURCE must be claim, mapping or external');
+  for (const [option, selected] of Object.entries({
+    CLIENT_ID: verification === 'introspection',
+    CLIENT_SECRET: verification === 'introspection',
+    MAPPING_FILE: source === 'mapping',
+    ACCESS_CLAIM: source === 'claim',
+    GRANTS_URL: source === 'external',
+    GRANTS_TOKEN: source === 'external',
+  })) {
+    if (!selected && setting(option))
+      throw new Error(`Unexpected SIMPLE_MEMORY_OAUTH_${option} for selected OAuth configuration`);
+  }
+  const verifier =
+    verification === 'jwt'
+      ? ({ kind: verification } as const)
+      : ({
+          kind: verification,
+          clientId: required('CLIENT_ID'),
+          clientSecret: required('CLIENT_SECRET'),
+        } as const);
+  if (source === 'external') {
+    const url = secureServiceUrl(required('GRANTS_URL'), 'SIMPLE_MEMORY_OAUTH_GRANTS_URL');
+    return { verifier, grants: { kind: source, url, token: required('GRANTS_TOKEN') } };
+  }
+  if (source === 'mapping') {
+    const file = required('MAPPING_FILE');
+    try {
+      return {
+        verifier,
+        grants: { kind: source, ...parseGrantMapping(JSON.parse(readFileSync(file, 'utf8'))) },
+      };
+    } catch {
+      throw new Error('Cannot read or validate SIMPLE_MEMORY_OAUTH_MAPPING_FILE');
+    }
+  }
+  return { verifier, grants: { kind: source } };
+}
+
+export function secureServiceUrl(
+  value: string,
+  name: string,
+  options: { allowQuery?: boolean } = {},
+): URL {
   let url: URL;
   try {
     url = new URL(value);
@@ -163,8 +219,9 @@ function secureServiceUrl(value: string, name: string): URL {
   if (url.protocol !== 'https:' && !(url.protocol === 'http:' && loopback)) {
     throw new Error(`${name} must use HTTPS outside loopback development`);
   }
-  if (url.username || url.password || url.search || url.hash) {
-    throw new Error(`${name} must not contain credentials, a query, or a fragment`);
+  if (url.search && !options.allowQuery) throw new Error(`${name} must not contain a query`);
+  if (url.username || url.password || url.hash) {
+    throw new Error(`${name} must not contain credentials or a fragment`);
   }
   return url;
 }
@@ -212,6 +269,7 @@ function accessConfiguration(): AccessConfiguration {
     if (parsedPublicUrl.pathname !== '/mcp') {
       throw new Error('SIMPLE_MEMORY_HTTP_PUBLIC_URL must identify the /mcp endpoint');
     }
+    access.oauth = oauthOptions();
     access.httpPublicUrl = publicUrl;
     access.oauthIssuer = issuer;
     access.oauthAudience = process.env.SIMPLE_MEMORY_OAUTH_AUDIENCE?.trim() || publicUrl;

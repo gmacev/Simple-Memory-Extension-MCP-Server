@@ -6,6 +6,7 @@ import type { Logger } from '../logger.js';
 import { compileSchema } from '../validation.js';
 import { ModelWorkerFailureError } from './inference-errors.js';
 import type { ManagedModelRuntime } from './managed-runtime.js';
+import { workerEnvironment } from './worker-environment.js';
 
 const workerResponseSchema = compileSchema(
   z.discriminatedUnion('ok', [
@@ -84,7 +85,7 @@ export class ModelWorkerTransport implements InferenceWorkerTransport {
     const child = spawn(worker.pythonExecutablePath, ['-m', 'simple_memory_models.worker'], {
       cwd: worker.pythonProjectPath,
       env: {
-        ...process.env,
+        ...workerEnvironment(),
         ...(this.runtime ? { PYTHONPATH: '', PYTHONNOUSERSITE: '1' } : {}),
         PYTHONUNBUFFERED: '1',
         PYTHONUTF8: '1',

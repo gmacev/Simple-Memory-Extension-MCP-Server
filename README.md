@@ -256,16 +256,16 @@ Local installations can use the defaults.
 | `SIMPLE_MEMORY_FIXED_PRINCIPAL` | Trusted actor identity used by a fixed stdio process | Required in `fixed` mode |
 | `SIMPLE_MEMORY_FIXED_ACCESS` | JSON object containing fixed per-space `read`, `write`, or `manage` grants | Required in `fixed` mode |
 | `SIMPLE_MEMORY_HTTP_PUBLIC_URL` | Public MCP resource URL, including `/mcp` | Required in `oauth` mode |
-| `SIMPLE_MEMORY_OAUTH_ISSUER` | OAuth/OIDC issuer discovered for metadata and JWKS | Required in `oauth` mode |
-| `SIMPLE_MEMORY_OAUTH_AUDIENCE` | Required JWT audience | Public MCP URL |
-| `SIMPLE_MEMORY_OAUTH_ACCESS_CLAIM` | JWT claim containing the `spaces` grant map | `simple_memory_access` |
+| `SIMPLE_MEMORY_OAUTH_ISSUER` | OAuth/OIDC issuer for discovery | Required in `oauth` mode |
+| `SIMPLE_MEMORY_OAUTH_AUDIENCE` | Required access token audience | Public MCP URL |
+| `SIMPLE_MEMORY_OAUTH_ACCESS_CLAIM` | Verified claim containing the `spaces` grant map | `simple_memory_access` |
 | `SIMPLE_MEMORY_HTTP_ALLOW_UNAUTHENTICATED_NON_LOOPBACK` | Explicitly allow unsafe open HTTP outside loopback | `false` |
 
 Open HTTP defaults to loopback only. OAuth requires HTTPS except on loopback.
 
 ### Access control for shared use
 
-Use `fixed` to restrict local agents to specific spaces, or `oauth` for a shared HTTP server.
+Use `fixed` to restrict local agents to specific spaces, or `oauth` for a shared HTTP server. The [HTTP authorization guide](HTTP-AUTH.md) covers JWT verification, introspection, claim mapping and live space permissions.
 
 ```text
 SIMPLE_MEMORY_ACCESS_MODE=fixed

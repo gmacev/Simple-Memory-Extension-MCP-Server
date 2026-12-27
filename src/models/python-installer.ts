@@ -5,6 +5,7 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import * as z from 'zod/v4';
 import type { Logger } from '../logger.js';
+import { workerEnvironment } from './worker-environment.js';
 
 const exec = promisify(execFile);
 const wheelManifest = z.object({
@@ -161,7 +162,7 @@ export async function preparePrivatePython(
   const version = (await readFile(path.join(project, '.python-version'), 'utf8')).trim();
   const uv = await installUv(root, project, logger, signal);
   const env = {
-    ...process.env,
+    ...workerEnvironment(),
     UV_PYTHON_INSTALL_DIR: path.join(root, 'tools', 'python'),
     UV_PYTHON_DOWNLOADS: 'automatic',
   };

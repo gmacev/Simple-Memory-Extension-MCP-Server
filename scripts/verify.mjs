@@ -36,6 +36,7 @@ const checks = [
   [process.execPath, ['scripts/multilingual-temporal-probe.mjs']],
   [process.execPath, ['scripts/temporal-passage-probe.mjs']],
   [process.execPath, ['scripts/http-probe.mjs']],
+  [process.execPath, ['scripts/auth-probe.mjs']],
   [process.execPath, ['scripts/operations-probe.mjs']],
   [process.execPath, ['scripts/live-probe.mjs', '--models-disabled']],
   [process.execPath, ['scripts/load-probe.mjs', '--models-disabled']],

@@ -12,13 +12,12 @@ import {
   type AuthorizationService,
   type MemoryScope,
   memoryScopes,
-  type SpaceAccessLevel,
+  oauthAuthExtra,
 } from '../access/authorization.js';
 import type { MemoryService } from '../application/memory-service.js';
-import type { AppConfig } from '../config.js';
+import { type AppConfig, secureServiceUrl } from '../config.js';
 import type { Logger } from '../logger.js';
 import { buildMcpServer, mcpToolAccessLevels } from '../mcp/server.js';
-import { SIMPLE_MEMORY_VERSION } from '../version.js';
 
 export interface HttpServerHandle {
   close(): Promise<void>;
@@ -27,22 +26,6 @@ export interface HttpServerHandle {
 function isLoopback(host: string): boolean {
   const normalized = host.startsWith('[') && host.endsWith(']') ? host.slice(1, -1) : host;
   return normalized === '127.0.0.1' || normalized === 'localhost' || normalized === '::1';
-}
-
-function requireSecureRemoteUrl(value: string, label: string): URL {
-  let url: URL;
-  try {
-    url = new URL(value);
-  } catch {
-    throw new Error(`${label} must be a valid URL`);
-  }
-  if (url.username || url.password || url.search || url.hash) {
-    throw new Error(`${label} must not contain credentials, a query, or a fragment`);
-  }
-  if (url.protocol !== 'https:' && !(url.protocol === 'http:' && isLoopback(url.hostname))) {
-    throw new Error(`${label} must use HTTPS outside loopback development`);
-  }
-  return url;
 }
 
 function normalizeOrigin(value: string): string {
@@ -100,39 +83,15 @@ function allowedOrigins(host: string, port: number, configured: string | undefin
   return [normalizeOrigin(`http://${urlHost(host)}:${String(port)}`)];
 }
 
-function decodeMcpHeader(value: string): string | null {
-  const prefix = '=?base64?';
-  const suffix = '?=';
-  if (!value.startsWith(prefix) || !value.endsWith(suffix)) return value;
-  const encoded = value.slice(prefix.length, -suffix.length);
-  try {
-    return Buffer.from(encoded, 'base64').toString('utf8');
-  } catch {
-    return null;
-  }
-}
-
-function scopeForLevel(level: SpaceAccessLevel): MemoryScope {
-  if (level === 'manage') return 'memory:manage';
-  if (level === 'write') return 'memory:write';
-  return 'memory:read';
-}
-
-function toolAccessLevel(name: string): SpaceAccessLevel | null {
-  for (const [toolName, level] of Object.entries(mcpToolAccessLevels)) {
-    if (toolName === name) return level;
-  }
-  return null;
-}
+const toolLevels = new Map(Object.entries(mcpToolAccessLevels));
 
 function requiredScope(request: Parameters<RequestHandler>[0]): MemoryScope {
-  if (request.header('Mcp-Method') !== 'tools/call') return 'memory:read';
-  const rawName = request.header('Mcp-Name');
-  if (!rawName) return 'memory:read';
-  const name = decodeMcpHeader(rawName);
-  if (!name) return 'memory:read';
-  const level = toolAccessLevel(name);
-  return level ? scopeForLevel(level) : 'memory:read';
+  const body = request.body;
+  if (body?.method !== 'tools/call' || typeof body.params?.name !== 'string') return 'memory:read';
+  const name = body.params.name;
+  if (name === 'memory_status' && body.params.arguments?.probeModels === true)
+    return 'memory:manage';
+  return `memory:${toolLevels.get(name) ?? 'read'}`;
 }
 
 function closeHttpServer(server: HttpServer): Promise<void> {
@@ -174,20 +133,6 @@ export async function startHttpServer(
     allowedOrigins: [...new Set(origins.map((origin) => new URL(origin).hostname))],
     jsonLimit: '2mb',
   });
-  app.get('/healthz', (_request, response) => {
-    response.setHeader('Cache-Control', 'no-store');
-    response.status(200).json({ status: 'ok', version: SIMPLE_MEMORY_VERSION });
-  });
-  app.get('/readyz', async (_request, response) => {
-    response.setHeader('Cache-Control', 'no-store');
-    try {
-      const readiness = await service.readiness();
-      response.status(readiness.ready ? 200 : 503).json(readiness);
-    } catch (error) {
-      logger.warn('Readiness check failed', { error: String(error) });
-      response.status(503).json({ ready: false, reasons: ['database unavailable'] });
-    }
-  });
   app.use((request, response, next) => {
     const origin = request.headers.origin;
     if (origin === undefined || origins.includes(origin)) {
@@ -201,19 +146,33 @@ export async function startHttpServer(
     });
   });
 
+  app.get('/healthz', (_request, response) => {
+    response.setHeader('Cache-Control', 'no-store');
+    response.status(200).json({ status: 'ok' });
+  });
+  app.get('/readyz', async (_request, response) => {
+    response.setHeader('Cache-Control', 'no-store');
+    try {
+      const readiness = await service.readiness();
+      response.status(readiness.ready ? 200 : 503).json({ ready: readiness.ready });
+    } catch (error) {
+      logger.warn('Readiness check failed', { error: String(error) });
+      response.status(503).json({ ready: false });
+    }
+  });
   if (config.access.mode === 'oauth') {
     if (!config.access.httpPublicUrl || !config.access.oauthIssuer) {
       throw new Error('OAuth HTTP configuration is incomplete');
     }
-    const publicUrl = requireSecureRemoteUrl(
+    const publicUrl = secureServiceUrl(
       config.access.httpPublicUrl,
       'SIMPLE_MEMORY_HTTP_PUBLIC_URL',
     );
     if (publicUrl.pathname !== '/mcp') {
       throw new Error('SIMPLE_MEMORY_HTTP_PUBLIC_URL must identify the /mcp endpoint');
     }
-    const issuer = requireSecureRemoteUrl(config.access.oauthIssuer, 'SIMPLE_MEMORY_OAUTH_ISSUER');
-    const { createOAuthRuntime } = await import('../access/oauth.js');
+    const issuer = secureServiceUrl(config.access.oauthIssuer, 'SIMPLE_MEMORY_OAUTH_ISSUER');
+    const { createOAuthRuntime, externalGrants } = await import('../access/oauth.js');
     const oauth = await createOAuthRuntime(config.access);
     const resourceMetadataUrl = getOAuthProtectedResourceMetadataUrl(publicUrl);
     app.use(
@@ -236,6 +195,18 @@ export async function startHttpServer(
       ]),
     );
     app.use('/mcp', (request, response, next) => {
+      // Reject ambiguous credentials before the SDK extracts the first bearer value.
+      const header = request.headers.authorization?.replace(/^Bearer +/iu, 'Bearer ');
+      if (header !== undefined) request.headers.authorization = header;
+      if (
+        request.query.access_token !== undefined ||
+        (header !== undefined &&
+          /^Bearer\b/iu.test(header) &&
+          !/^Bearer [A-Za-z0-9._~+/-]+=*$/iu.test(header))
+      ) {
+        response.status(400).json({ error: 'invalid_request' });
+        return;
+      }
       const middleware = scopeMiddleware.get(requiredScope(request));
       if (!middleware) {
         response.status(500).json({ error: 'server_error' });
@@ -243,6 +214,35 @@ export async function startHttpServer(
       }
       middleware(request, response, next);
     });
+    const source = config.access.oauth?.grants;
+    if (source?.kind === 'external') {
+      app.use('/mcp', async (request, response, next) => {
+        if (request.body?.method !== 'tools/call' && request.body?.method !== 'resources/read')
+          return next();
+        try {
+          const auth = request.auth;
+          const context = authorization.context(auth);
+          if (!auth || context.mode !== 'oauth' || !context.principal)
+            throw new Error('Missing OAuth context');
+          const grants = await externalGrants(
+            source,
+            oauth.metadata.issuer,
+            context.principal,
+            publicUrl.href,
+          );
+          auth.extra = oauthAuthExtra({
+            mode: 'oauth',
+            principal: context.principal,
+            globalLevel: context.globalLevel,
+            grants,
+          });
+        } catch {
+          response.status(503).json({ error: 'temporarily_unavailable' });
+          return;
+        }
+        next();
+      });
+    }
   }
 
   const handler = createMcpHandler(

@@ -1,6 +1,7 @@
 import type { AuthInfo } from '@modelcontextprotocol/server';
 import * as z from 'zod/v4';
 import { compileSchema } from '../validation.js';
+import type { OAuthOptions } from './grants.js';
 
 export const accessModes = ['open', 'fixed', 'oauth'] as const;
 export const spaceAccessLevels = ['read', 'write', 'manage'] as const;
@@ -14,6 +15,7 @@ export interface AccessConfiguration {
   mode: AccessMode;
   fixedPrincipal?: string;
   fixedGrants?: Record<string, SpaceAccessLevel>;
+  oauth?: OAuthOptions;
   oauthIssuer?: string;
   oauthAudience?: string;
   oauthAccessClaim: string;
@@ -157,7 +159,9 @@ export class AuthorizationService {
 
   public effectiveLevel(context: AccessContext, spaceId: string): SpaceAccessLevel | null {
     if (context.mode === 'open') return 'manage';
-    const grant = context.grants[spaceId] ?? context.grants['*'];
+    const grant = Object.hasOwn(context.grants, spaceId)
+      ? context.grants[spaceId]
+      : context.grants['*'];
     if (!grant) return null;
     return levelRank[grant] <= levelRank[context.globalLevel] ? grant : context.globalLevel;
   }

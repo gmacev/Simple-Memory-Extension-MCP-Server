@@ -226,42 +226,6 @@ HTTP deployments expose `/healthz` and `/readyz`. Run `npm run verify` to check 
 | `memory_feedback_list` | Read compact or detailed feedback history. |
 | `memory_status` | Inspect storage, indexing, and model health. |
 
-### Preference writes in v5
-
-When creating or revising a `user-preference`, supply a nonempty `content.rule` and one to three distinct, trimmed, single-line action phrases in `content.appliesTo` (up to 56 characters each). Put the primary action first. Keep sensitive details out of labels.
-
-```json
-{
-  "kind": "user-preference",
-  "content": {
-    "rule": "End handoffs with the rollback contact.",
-    "appliesTo": ["QA handoffs", "Staging instructions"],
-    "scope": "Release team",
-    "exceptions": "Skip private drafts."
-  }
-}
-```
-
-Existing preferences remain readable without migration. On their next edit, check which labels still apply and send the full content even with `mode: "preserve"`. Invalid writes leave the previous revision intact. Other memory kinds retain their existing content format.
-
-Ordinary searches can suggest a matching action label. Pass relevant `preferenceTopics` to `memory_list` in the same space. When a label matches directly, the excerpt shows the rule and its qualifications if they fit. Use `memory_get` for full details or `includeEvidence` for the matched field.
-
-### Revising memories
-
-Check that the connected server advertises `mode` before using it. A v3 server can silently ignore `mode: "preserve"` and clear omitted fields.
-
-Send complete `content` and use the latest `memory_get` result’s `revision.id` or a current search result’s `revisionId` as `expectedRevisionId`. After a conflict or historical read, fetch the latest record and reconcile changes before retrying.
-
-- `mode: "preserve"` keeps omitted revision fields, including sources, confidence and dates. Check that they still apply. Supplied fields replace whole values, including objects and arrays.
-- `mode: "replace"` clears omitted fields, matching v3 behavior. Use it when intentionally discarding old information.
-- Without a mode, writes that would drop populated fields are rejected with their names. Other writes still work unchanged.
-
-### When a write becomes searchable
-
-By default, `memory_create` and `memory_revise` save the revision and its indexing job, then make the text available for direct reads and lexical search before returning. An acknowledgement with `indexStatus: "pending"` means semantic indexing is still in progress. The previous revision drops out of current search immediately. Historical queries can still find it. Matched passage references may be omitted until tokenization finishes.
-
-If your next step depends on semantic search, pass `waitForIndex: true` and check for `indexStatus: "ready"`. During model preparation the result can still be `pending`. Disabled or unavailable models can yield `lexical-only`, and an indexing failure can yield `failed`. A saved revision does not need to be written again. Pending jobs resume on restart, and abandoned running jobs become eligible for recovery after 15 minutes.
-
 ## Environment variables
 
 Local installations can use the defaults.

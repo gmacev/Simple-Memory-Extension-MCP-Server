@@ -213,6 +213,7 @@ try {
     'python/bootstrap_runtime.py',
     'python/uv-wheels.json',
     'python/uv.lock',
+    'python/src/simple_memory_models/amd.py',
     'python/src/simple_memory_models/worker.py',
   ]) {
     assert.ok(files.includes(file), `Missing ${file} in the tarball`);

@@ -1,7 +1,7 @@
 {
   "name": "simple-memory-extension-mcp-server",
   "mcpName": "io.github.gmacev/simple-memory-extension-mcp-server",
-  "version": "6.0.0",
+  "version": "6.1.0",
   "description": "A local-first, generic persistent memory layer for MCP agents",
   "repository": {
     "type": "git",

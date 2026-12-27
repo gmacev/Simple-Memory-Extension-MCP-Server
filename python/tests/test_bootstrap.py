@@ -7,11 +7,14 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 PYTHON_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PYTHON_ROOT))
+sys.path.insert(0, str(PYTHON_ROOT / "src"))
 import bootstrap_runtime as bootstrap  # noqa: E402
+from simple_memory_models import amd  # noqa: E402
 
 LOCK = (PYTHON_ROOT / "uv.lock").read_text(encoding="utf-8")
 
@@ -111,6 +114,129 @@ class TorchSelectionTests(unittest.TestCase):
         packages = [{"name": "simple-memory-models", "dependencies": []}]
         with self.assertRaises(ValueError):
             bootstrap.torch_requirements(packages)
+
+
+class RadeonTests(unittest.TestCase):
+    amd = (r"pci\ven_1002&dev_744c", "32.1")
+    backend = bootstrap.radeon_backend([amd])
+
+    def test_windows_auto_and_overrides(self):
+        with (
+            patch.dict(
+                os.environ, {"SIMPLE_MEMORY_TORCH_BACKEND": "", "SIMPLE_MEMORY_DEVICE": "auto"}
+            ),
+            patch.object(bootstrap, "WINDOWS", True),
+            patch.object(sys, "platform", "win32"),
+            patch.object(sys, "getwindowsversion", create=True) as version,
+            patch.object(bootstrap.platform, "machine", return_value="AMD64"),
+            patch.object(subprocess, "run", side_effect=FileNotFoundError) as smi,
+            patch.object(bootstrap, "windows_adapters", return_value=[self.amd]),
+        ):
+            version.return_value.build = 22631
+            self.assertEqual(bootstrap.torch_backend(), self.backend)
+            version.return_value.build = 19045
+            self.assertEqual(bootstrap.torch_backend(), "auto")
+            version.return_value.build = 22631
+            os.environ["SIMPLE_MEMORY_DEVICE"] = "cpu"
+            self.assertEqual(bootstrap.torch_backend(), "auto")
+            os.environ["SIMPLE_MEMORY_DEVICE"] = "auto"
+            smi.side_effect = None
+            smi.return_value.stdout = "6.1"
+            self.assertEqual(bootstrap.torch_backend(), "cu126")
+            smi.return_value.stdout = "8.9"
+            self.assertEqual(bootstrap.torch_backend(), "auto")
+            os.environ["SIMPLE_MEMORY_TORCH_BACKEND"] = "cpu"
+            self.assertEqual(bootstrap.torch_backend(), "cpu")
+
+    def test_windows_vendor_only_and_driver_change(self):
+        self.assertTrue(self.backend.startswith("windows-rocm"))
+        self.assertEqual(bootstrap.radeon_backend([self.amd, self.amd]), self.backend)
+        self.assertNotEqual(bootstrap.radeon_backend([(self.amd[0], "32.2")]), self.backend)
+        future = (r"pci\ven_1002&dev_ffff", "99")
+        self.assertIsNotNone(bootstrap.radeon_backend([future]))
+        self.assertNotEqual(bootstrap.radeon_backend([future, self.amd]), self.backend)
+        self.assertIsNone(bootstrap.radeon_backend([self.amd, (r"pci\ven_10de", "1")]))
+        self.assertIsNone(bootstrap.radeon_backend([]))
+
+    def test_hip_info_is_dynamic(self):
+        with patch.object(subprocess, "run") as query:
+            query.return_value.stdout = b"gfx1502:xnack- gfx90a gfx1502 GFX1201"
+            python = Path("env/Scripts/python.exe")
+            self.assertEqual(
+                bootstrap.windows_gfx_targets(python), ["gfx1201", "gfx1502", "gfx90a"]
+            )
+            query.side_effect = FileNotFoundError
+            self.assertEqual(bootstrap.windows_gfx_targets(python), [])
+
+    def test_install_and_compute_before_ready(self):
+        packages = bootstrap.tomllib.loads(LOCK)["package"]
+        with (
+            patch.object(bootstrap, "run") as run,
+            patch.object(bootstrap, "windows_gfx_targets", return_value=["gfx1100"]),
+        ):
+            bootstrap.install_torch("uv", "python", self.backend, packages, ["sync"], {})
+        core, install, probe = run.call_args_list
+        self.assertIn("rocm-sdk-core==10.0.0", core.args[0])
+        self.assertIn("torch[device-gfx1100]==2.13.0+rocm10.0.0", install.args[0])
+        self.assertEqual(probe.args[0][-2], Path(amd.__file__))
+        self.assertEqual(probe.args[0][-1], "gfx1100")
+        self.assertEqual(probe.kwargs["timeout"], 90)
+
+    def test_linux_kfd_detection(self):
+        with tempfile.TemporaryDirectory() as temp, patch.object(os, "access") as access:
+            nodes = Path(temp)
+            for i, value in enumerate(["0", "90010", "110001", "120001", "invalid", "150002"]):
+                node = nodes / str(i)
+                node.mkdir()
+                (node / "properties").write_text(f"gfx_target_version {value}\n", encoding="ascii")
+            access.return_value = False
+            self.assertIsNone(bootstrap.linux_radeon_backend(nodes))
+            access.return_value = True
+            backend = bootstrap.linux_radeon_backend(nodes)
+            self.assertEqual(backend.split(":")[1], "gfx1101,gfx1201,gfx1502,gfx90a")
+
+    def test_linux_recovery_uses_cpu_wheel(self):
+        packages = bootstrap.tomllib.loads(LOCK)["package"]
+        with patch.object(
+            bootstrap,
+            "run",
+            side_effect=[None, subprocess.CalledProcessError(1, "probe"), None, None],
+        ) as run:
+            bootstrap.install_torch(
+                "uv", "python", "linux-rocm7.2:gfx1100:6.8", packages, ["sync"], {}
+            )
+        install, probe, clean, fallback = run.call_args_list
+        self.assertIn("rocm7.2", install.args[0])
+        self.assertEqual(probe.args[0][-1], "gfx1100")
+        self.assertIn("--no-install-package", clean.args[0])
+        self.assertIn("cpu", fallback.args[0])
+        self.assertIn("--reinstall-package", fallback.args[0])
+
+    def test_mixed_gpu_matches_verified_architecture(self):
+        devices = [
+            SimpleNamespace(gcnArchName="gfx1151", total_memory=32000, is_integrated=True),
+            SimpleNamespace(gcnArchName="gfx1100:xnack-", total_memory=16000),
+        ]
+        cuda = SimpleNamespace(
+            device_count=lambda: len(devices), get_device_properties=devices.__getitem__
+        )
+        self.assertEqual(amd.select_device(cuda, {"gfx1151", "gfx1100"}), (1, "gfx1100"))
+        self.assertEqual(amd.select_device(cuda, {"gfx1151"}), (0, "gfx1151"))
+        self.assertIsNone(amd.select_device(cuda, {"gfx1201"}))
+
+    def test_failed_install_or_probe_restores_cpu_and_cancellation_propagates(self):
+        for error in (subprocess.CalledProcessError(1, "uv"), subprocess.TimeoutExpired("gpu", 90)):
+            with (
+                patch.object(bootstrap, "install_radeon", side_effect=error),
+                patch.object(bootstrap, "run") as run,
+            ):
+                bootstrap.install_torch("uv", "python", self.backend, [], ["sync"], {})
+                run.assert_called_once_with(["sync", "--reinstall-package", "torch"], env={})
+        with (
+            patch.object(bootstrap, "install_radeon", side_effect=InterruptedError),
+            self.assertRaises(InterruptedError),
+        ):
+            bootstrap.install_torch("uv", "python", self.backend, [], ["sync"], {})
 
 
 class WorkerSnapshotTests(unittest.TestCase):

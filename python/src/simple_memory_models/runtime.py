@@ -58,6 +58,17 @@ def accelerator_available(name: str) -> bool:
 
 
 def preferred_device() -> str:
+    if getattr(torch.version, "hip", None):
+        from .amd import MARKER, ranked_devices
+
+        if MARKER.is_file():
+            verified, _, arch = MARKER.read_text(encoding="ascii").partition(":")
+            matches = [i for i, _ in ranked_devices(torch.cuda, {arch})]
+            if not matches:
+                return "cpu"
+            index = next((i for i in matches if str(i) == verified), matches[0])
+            torch.cuda.set_device(index)
+            return f"cuda:{index}"
     for device in ("cuda", "xpu", "mps"):
         if accelerator_available(device):
             return device

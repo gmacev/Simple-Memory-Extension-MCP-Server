@@ -300,6 +300,10 @@ Simple Memory uses a supported GPU when available and falls back to CPU. Use the
 
 If you supply your own Python environment, install the matching Simple Memory worker from the repository's `python` directory when upgrading.
 
+AMD GPU acceleration is experimental on Windows 11 x64 and Linux x86-64. Leave the device and backend settings unset for automatic detection. Windows uses AMD's HIP tools to identify GPU architectures and may download kernels for all architectures if detection fails. Linux checks the kernel's GPU topology and requires access to `/dev/kfd`. Support depends on the driver and the available PyTorch and ROCm builds.
+
+The installer checks GPU matrix multiplication and attention before caching the environment. If ROCm installation or the check fails, it tries a CPU build. Set `SIMPLE_MEMORY_TORCH_BACKEND=cpu` to skip GPU installation.
+
 Standard Hugging Face variables such as `HF_HOME` can also be used to relocate the shared model cache.
 
 ## License

@@ -6,6 +6,7 @@ import * as z from 'zod/v4';
 import type { AppConfig } from '../config.js';
 import { MemoryIdentityConflictError } from '../domain/errors.js';
 import { contentHash, parseJsonValue, stableStringify } from '../domain/json.js';
+import { validatePreference, validTopic } from '../domain/preferences.js';
 import type {
   ContentFeedbackSignal,
   FeedbackStatus,
@@ -844,6 +845,7 @@ export class MemoryStore {
         );
         if (existing) return String(existing.id);
       }
+      validatePreference(input);
       if (logicalKey) {
         const existing = this.getRow(
           'SELECT * FROM memories WHERE space_id = ? AND logical_key = ?',
@@ -929,6 +931,7 @@ export class MemoryStore {
       );
     }
     const input = resolveRevision(current.revision, request);
+    validatePreference(input, current.revision);
     assertTemporalRange(input.validFrom, input.validTo);
     const revisionId = randomUUID();
     const timestamp = now();
@@ -1766,7 +1769,42 @@ export class MemoryStore {
     };
   }
 
-  public preferenceIndex(spaceId: string, shown: string[], rankedIds?: string[]) {
+  // Read only the revisions already authorized and selected for this result page.
+  public preferenceExcerpts(ids: string[], limit: number): Map<string, string> {
+    const excerpts = new Map<string, string>();
+    for (const row of this.allRows(
+      `SELECT id,content_json FROM memory_revisions
+      WHERE kind='user-preference' AND id IN (SELECT value FROM json_each(?))`,
+      JSON.stringify(ids),
+    )) {
+      const content = parseJsonValue(String(row.content_json));
+      if (
+        !content ||
+        typeof content !== 'object' ||
+        Array.isArray(content) ||
+        typeof content.rule !== 'string' ||
+        !content.rule.trim()
+      )
+        continue;
+      const { appliesTo, evidence, ...preference } = content;
+      // Preserve custom qualifiers too. Never silently truncate an exception.
+      const text = JSON.stringify(preference);
+      excerpts.set(
+        String(row.id),
+        text.length <= limit
+          ? text
+          : 'Read this preference with memory_get before applying it (rule or qualifications exceed excerpt limit).',
+      );
+    }
+    return excerpts;
+  }
+
+  public preferenceIndex(
+    spaceId: string,
+    shown: string[],
+    rankedIds?: string[],
+    matches?: Map<string, number>,
+  ) {
     const from = `FROM memories m JOIN memory_revisions r ON r.id=m.current_revision_id
       JOIN spaces s ON s.id=m.space_id AND s.deleted_at IS NULL
       WHERE m.space_id=? AND ${currentPreference}`;
@@ -1780,7 +1818,9 @@ export class MemoryStore {
       : '';
     const omit = shown.length ? `AND m.id NOT IN (${shown.map(() => '?').join(',')})` : '';
     const rows = this.allRows(
-      `SELECT (SELECT trim(value) FROM json_each(r.content_json,'$.appliesTo')
+      `SELECT r.id AS rid,
+        ${matches?.size ? "json_extract(r.content_json,'$.appliesTo') AS labels," : ''}
+        (SELECT trim(value) FROM json_each(r.content_json,'$.appliesTo')
         WHERE type='text' AND length(trim(value)) BETWEEN 1 AND 56 ORDER BY key LIMIT 1) AS topic
       ${from} AND ${hasPreferenceRule} ${omit}
       ORDER BY ${rank} m.updated_at DESC, m.id DESC LIMIT 32`,
@@ -1788,14 +1828,17 @@ export class MemoryStore {
       ...shown,
       ...(rankedIds.length ? [JSON.stringify(rankedIds)] : []),
     );
-    for (const { topic } of rows) {
-      if (
-        typeof topic === 'string' &&
-        topic.length <= 56 &&
-        !/[\r\n]/.test(topic) &&
-        !topics.includes(topic)
-      )
+    for (const { topic: primary, rid, labels } of rows) {
+      const match = matches?.get(String(rid));
+      const selected = match === undefined ? undefined : JSON.parse(String(labels))[match];
+      // A stale alias or a duplicate suggestion must not hide a distinct primary.
+      for (const label of [selected, primary]) {
+        if (typeof label !== 'string') continue;
+        const topic = label.trim();
+        if (!validTopic(topic) || topics.includes(topic)) continue;
         topics.push(topic);
+        break;
+      }
       if (topics.length === 4) break;
     }
     return { count, topics };

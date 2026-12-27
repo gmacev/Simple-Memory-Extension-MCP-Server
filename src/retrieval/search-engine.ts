@@ -14,6 +14,7 @@ import type { ModelReadiness } from '../models/managed-runtime.js';
 import type { ModelClient } from '../models/model-client.js';
 import type { MemoryStore, RankedSegment } from '../storage/memory-store.js';
 import { passageRef } from './passage-ref.js';
+import { labelIndex, preferredAliases } from './preference-labels.js';
 import { datedExcerpt, queryTimeWindows, recordedSnapshotTime } from './temporal.js';
 
 interface FusedCandidate {
@@ -429,9 +430,11 @@ export class SearchEngine {
       stages.lexicalMs = roundStageMs(performance.now() - lexicalStarted);
     }
 
+    let semanticHits: RankedSegment[] | undefined;
     if (semanticCandidates) {
       try {
-        addRanking(fused, await semanticCandidates, 'semantic');
+        semanticHits = await semanticCandidates;
+        addRanking(fused, semanticHits, 'semantic');
       } catch (error) {
         degraded = true;
         degradationReason = `Semantic retrieval unavailable: ${String(error)}`;
@@ -546,9 +549,27 @@ export class SearchEngine {
       }
     }
 
-    const results: SearchResult[] = ordered.slice(0, topK).map((candidate) => ({
+    const page = ordered.slice(0, topK);
+    // Keep literal passages and explicit evidence requests aligned with their source.
+    const ruleIds =
+      options.preferRuleExcerpt && !phrase
+        ? page
+            .filter(
+              (candidate) =>
+                candidate.record.revision.kind === 'user-preference' &&
+                !candidate.temporalPassage &&
+                labelIndex(candidate.path) !== undefined,
+            )
+            .map((candidate) => candidate.revisionId)
+        : [];
+    const rules = ruleIds.length
+      ? this.store.preferenceExcerpts(ruleIds, EXCERPT_LIMIT)
+      : undefined;
+    const results: SearchResult[] = page.map((candidate) => ({
       memory: candidate.record,
-      excerpt: phrase ? candidate.excerpt.slice(0, EXCERPT_LIMIT) : contextualExcerpt(candidate),
+      excerpt: phrase
+        ? candidate.excerpt.slice(0, EXCERPT_LIMIT)
+        : (rules?.get(candidate.revisionId) ?? contextualExcerpt(candidate)),
       segmentPath: candidate.path,
       ...(options.includeMatch &&
       !phrase &&
@@ -574,12 +595,13 @@ export class SearchEngine {
       timingMs: Math.round((performance.now() - started) * 100) / 100,
     };
     if (options.spaceIds?.length === 1 && !options.kinds && !phrase && !temporal) {
-      response.rankedPreferenceIds = beforePruning
-        .filter(
-          ({ record }) =>
-            record.revision.kind === 'user-preference' && record.spaceId === options.spaceIds?.[0],
-        )
-        .map(({ memoryId }) => memoryId);
+      const preferences = beforePruning.filter(
+        ({ record }) =>
+          record.revision.kind === 'user-preference' && record.spaceId === options.spaceIds?.[0],
+      );
+      response.rankedPreferenceIds = preferences.map(({ memoryId }) => memoryId);
+      const matches = preferredAliases(preferences, semanticHits);
+      if (matches.size) response.matchedPreferenceLabels = matches;
     }
     if (Object.keys(stages).length > 0) response.stageTimings = stages;
     if (degradationReason) response.degradationReason = degradationReason;

@@ -17,6 +17,7 @@ const checks = [
   [process.execPath, ['scripts/stdio-session-probe.mjs']],
   [process.execPath, ['scripts/structured-output-probe.mjs']],
   [process.execPath, ['scripts/preference-suggestions-probe.mjs']],
+  [process.execPath, ['scripts/preference-labels-probe.mjs']],
   [process.execPath, ['scripts/cross-space-links-probe.mjs']],
   [process.execPath, ['scripts/lexical-recall-probe.mjs']],
   [process.execPath, ['scripts/vector-metadata-probe.mjs']],

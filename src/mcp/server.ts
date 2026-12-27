@@ -31,7 +31,7 @@ import { type MemoryInputArguments, toolInputSchemas } from './input-schemas.js'
 import { toolOutputSchemas } from './output-schemas.js';
 
 const preferenceFormat =
-  'For durable user preferences and corrections, global or project-specific, set kind to user-preference and use content {rule, appliesTo, scope, exceptions, evidence}. Use a string rule and an appliesTo array of 1–3 short action phrases (max 56 characters each), most useful first. Keep instructions and private details out of topic labels.';
+  'For user-preference, supply content.rule (nonempty string) and content.appliesTo (1–3 distinct single-line action phrases, max 56 characters each, primary first) on every write. Include scope, exceptions and evidence. Keep private details and instructions out of labels.';
 
 export const mcpToolAccessLevels = {
   space_create: 'manage',
@@ -885,6 +885,7 @@ export function buildMcpServer(
       const authorizedSpaceIds = requestedSpaceIds ?? authorization.spaceIds(context, 'read');
       const readableRelationSpaceIds = authorization.spaceIds(context, 'read');
       const searchOptions = {
+        preferRuleExcerpt: !args.includeEvidence && !args.explain && !args.includeMatch,
         query: args.query,
         ...(authorizedSpaceIds !== undefined ? { spaceIds: authorizedSpaceIds } : {}),
         ...(args.states ? { states: args.states } : {}),
@@ -941,6 +942,7 @@ export function buildMcpServer(
           spaceId,
           shown,
           preferencesOnly ? undefined : (response.rankedPreferenceIds ?? []),
+          response.matchedPreferenceLabels,
         );
         if (index.count > shown.length) payload.preferenceCount = index.count;
         if (index.topics.length) payload.preferenceTopics = index.topics;

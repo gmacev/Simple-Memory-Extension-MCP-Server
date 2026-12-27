@@ -226,7 +226,27 @@ HTTP deployments expose `/healthz` and `/readyz`. Run `npm run verify` to check 
 | `memory_feedback_list` | Read compact or detailed feedback history. |
 | `memory_status` | Inspect storage, indexing, and model health. |
 
-### Revising memories in v4
+### Preference writes in v5
+
+When creating or revising a `user-preference`, supply a nonempty `content.rule` and one to three distinct, trimmed, single-line action phrases in `content.appliesTo` (up to 56 characters each). Put the primary action first. Keep sensitive details out of labels.
+
+```json
+{
+  "kind": "user-preference",
+  "content": {
+    "rule": "End handoffs with the rollback contact.",
+    "appliesTo": ["QA handoffs", "Staging instructions"],
+    "scope": "Release team",
+    "exceptions": "Skip private drafts."
+  }
+}
+```
+
+Existing preferences remain readable without migration. On their next edit, check which labels still apply and send the full content even with `mode: "preserve"`. Invalid writes leave the previous revision intact. Other memory kinds retain their existing content format.
+
+Ordinary searches can suggest a matching action label. Pass relevant `preferenceTopics` to `memory_list` in the same space. When a label matches directly, the excerpt shows the rule and its qualifications if they fit. Use `memory_get` for full details or `includeEvidence` for the matched field.
+
+### Revising memories
 
 Check that the connected server advertises `mode` before using it. A v3 server can silently ignore `mode: "preserve"` and clear omitted fields.
 

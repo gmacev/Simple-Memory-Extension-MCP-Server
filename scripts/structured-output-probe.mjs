@@ -613,7 +613,112 @@ try {
     ...pref,
     content: { ...bodyRule, evidence: 'Source note' },
   });
-  await call('memory_create', { ...pref, content: 'Legacy rule' });
+  for (const content of [
+    'Legacy rule',
+    { rule: ' ', appliesTo: ['x'] },
+    { rule: 123, appliesTo: ['x'] },
+    { rule: 'x', appliesTo: 'x' },
+    { rule: 'Missing labels' },
+    ...[
+      [],
+      [''],
+      ['a', 'b', 'c', 'd'],
+      ['a', 'a'],
+      ['a\nb'],
+      ['x'.repeat(57)],
+      [' padded '],
+      ['a\u2028b'],
+      ['\u0000'],
+      [1],
+    ].map((appliesTo) => ({ rule: 'Invalid', appliesTo })),
+  ]) {
+    const rejected = await client.callTool({
+      name: 'memory_create',
+      arguments: { ...pref, content },
+    });
+    assert.equal(rejected.isError, true);
+    assert.match(rejected.content[0].text, /appliesTo/);
+  }
+  const rejected = await client.callTool({
+    name: 'memory_revise',
+    arguments: {
+      memoryId: subject.id,
+      expectedRevisionId: subject.revisionId,
+      mode: 'preserve',
+      content: { rule: 'Change' },
+    },
+  });
+  assert.equal(rejected.isError, true);
+  assert.match(rejected.content[0].text, /review subject/);
+  assert.equal(
+    (await call('memory_get', { memoryId: subject.id })).revision.id,
+    subject.revisionId,
+  );
+  const alias = await recall({ query: 'review subject' });
+  assert.equal(alias.results[0].id, subject.id);
+  assert.deepEqual(JSON.parse(alias.results[0].excerpt), {
+    rule: titleRule.rule,
+    scope: titleRule.scope,
+  });
+  const evidence = await recall({ query: 'review subject', includeEvidence: true });
+  assert.match(evidence.results[0].excerpt, /review subject/);
+  const match = await recall({ query: 'PR body' });
+  assert.equal(
+    JSON.parse(match.results.find((x) => x.id === body.id).excerpt).exceptions,
+    bodyRule.exceptions,
+  );
+  const extraSpace = await call('space_create', { name: 'Preference boundaries' });
+  const extra = { ...pref, spaceId: extraSpace.id };
+  const oversized = await call('memory_create', {
+    ...extra,
+    content: {
+      rule: 'Do not return this without all conditions.',
+      exceptions: 'x'.repeat(2400),
+      appliesTo: ['oversizedalias', 'x'.repeat(56)],
+    },
+  });
+  const longHit = await recall({ query: 'oversizedalias', spaceIds: [extra.spaceId] });
+  assert.equal(longHit.results[0].id, oversized.id);
+  assert.match(longHit.results[0].excerpt, /memory_get/);
+  assert.doesNotMatch(longHit.results[0].excerpt, /Do not return/);
+  const old = await call('memory_create', {
+    ...extra,
+    content: { rule: 'First', appliesTo: ['primaryone', 'secondaryneedle'] },
+  });
+  await call('memory_create', {
+    spaceId: extra.spaceId,
+    title: 'secondaryneedle details',
+    content: 'secondaryneedle secondaryneedle secondaryneedle',
+  });
+  const hints = await recall({ spaceIds: [extra.spaceId], query: 'secondaryneedle' });
+  assert.equal(hints.preferenceTopics[0], 'secondaryneedle');
+  assert.equal((await lookup(['secondaryneedle'], { spaceId: extra.spaceId })).items[0].id, old.id);
+  const changed = await call('memory_revise', {
+    memoryId: old.id,
+    expectedRevisionId: old.revisionId,
+    mode: 'preserve',
+    content: { rule: 'Second', appliesTo: ['replacementonly'] },
+  });
+  assert.equal((await lookup(['secondaryneedle'], { spaceId: extra.spaceId })).items.length, 0);
+  assert.equal(
+    (await lookup(['replacementonly'], { spaceId: extra.spaceId })).items[0].revisionId,
+    changed.revisionId,
+  );
+  assert.deepEqual(
+    (await call('memory_get', { memoryId: old.id, revisionId: old.revisionId })).revision.content
+      .appliesTo,
+    ['primaryone', 'secondaryneedle'],
+  );
+  const conflict = await client.callTool({
+    name: 'memory_revise',
+    arguments: {
+      memoryId: old.id,
+      expectedRevisionId: old.revisionId,
+      mode: 'preserve',
+      content: { rule: 'Stale' },
+    },
+  });
+  assert.match(conflict.content[0].text, /Revision conflict/);
   const outside = await call('memory_create', {
     ...pref,
     spaceId: 'default',
@@ -633,7 +738,7 @@ try {
   assert.equal((await lookup(['hidden topic'])).items.length, 0);
   const resultWithTopics = await recall();
   assert.deepEqual(resultWithTopics.results, baseline.results);
-  assert.equal(resultWithTopics.preferenceCount, 3);
+  assert.equal(resultWithTopics.preferenceCount, 2);
   assert.deepEqual(resultWithTopics.preferenceTopics.sort(), ['PR body', 'PR title']);
   const both = await lookup([...resultWithTopics.preferenceTopics, 'review subject']);
   assert.equal(both.items.length, 2);
@@ -766,7 +871,7 @@ try {
     });
   const bounded = await recall();
   assert.equal(bounded.preferenceTopics.length, 4);
-  assert.equal(bounded.preferenceCount, 7);
+  assert.equal(bounded.preferenceCount, 6);
   assert.equal((await lookup(bounded.preferenceTopics)).items.length, 4);
   // An older rule below the primary cutoff must compete before the topic
   // limit is applied, even when newer preferences dominate the space.

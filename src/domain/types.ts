@@ -303,6 +303,7 @@ export interface SearchOptions {
   expandRelations?: boolean;
   includeSourceMetadata?: boolean;
   includeMatch?: boolean;
+  preferRuleExcerpt?: boolean;
   relationSpaceIds?: string[];
 }
 
@@ -336,6 +337,7 @@ export interface SearchStageTimings {
 export interface SearchResponse {
   /** Internal retrieval order before result pruning. Not part of the MCP payload. */
   rankedPreferenceIds?: string[];
+  matchedPreferenceLabels?: Map<string, number>;
   temporal?: SearchTemporalContext;
   query: string;
   mode: string;

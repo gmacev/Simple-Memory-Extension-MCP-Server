@@ -282,8 +282,13 @@ export class MemoryService {
     }
   }
 
-  public preferenceIndex(spaceId: string, shown: string[], rankedIds?: string[]) {
-    return this.store.preferenceIndex(spaceId, shown, rankedIds);
+  public preferenceIndex(
+    spaceId: string,
+    shown: string[],
+    rankedIds?: string[],
+    matches?: Map<string, number>,
+  ) {
+    return this.store.preferenceIndex(spaceId, shown, rankedIds, matches);
   }
 
   public listMemories(filters: MemoryListFilters): ReturnType<MemoryStore['listMemories']> {

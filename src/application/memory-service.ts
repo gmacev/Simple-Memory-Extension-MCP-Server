@@ -17,7 +17,7 @@ import type {
 } from '../domain/types.js';
 import type { Indexer } from '../indexing/indexer.js';
 import type { Logger } from '../logger.js';
-import type { ModelReadiness } from '../models/managed-runtime.js';
+import type { ModelProgress, ModelReadiness } from '../models/managed-runtime.js';
 import type { ModelClient } from '../models/model-client.js';
 import type { SearchEngine } from '../retrieval/search-engine.js';
 import {
@@ -476,7 +476,13 @@ export class MemoryService {
       }
     }
     const storageStatus = this.store.status(options.spaceIds);
-    const runtimeStatus = this.modelRuntime ? { modelRuntime: this.modelRuntime.status } : {};
+    const modelRuntimeMessage = this.modelRuntime?.message;
+    const runtimeStatus = this.modelRuntime
+      ? {
+          modelRuntime: this.modelRuntime.status,
+          ...(modelRuntimeMessage && { modelRuntimeMessage }),
+        }
+      : {};
     if (!options.includeDetails && !probeModels) {
       const memories = z
         .object({
@@ -601,7 +607,7 @@ export class MemoryService {
   }
 
   public async upgradeEmbeddingIndex(
-    reportProgress: (message: string) => void = () => undefined,
+    reportProgress: ModelProgress = () => undefined,
     signal?: AbortSignal,
   ): Promise<{
     required: boolean;
@@ -628,6 +634,7 @@ export class MemoryService {
     if (this.config.modelsEnabled) {
       reportProgress(
         'Validating the configured embedding model before changing the semantic index',
+        'validating the embedding model for the semantic index',
       );
       const vector = await this.models.embedQuery('Simple Memory embedding migration readiness');
       const actual = await this.models.embeddingProfile();
@@ -650,6 +657,7 @@ export class MemoryService {
       prepared.total === 0
         ? 'Semantic index is empty; recording the new embedding generation'
         : `One-time semantic index upgrade: ${String(prepared.total)} revisions require ${configuredProfile.model} embeddings`,
+      'updating the semantic index',
     );
     let lastReported = -1;
     const result = this.config.modelsEnabled
@@ -680,9 +688,9 @@ export class MemoryService {
   }
 
   public async warmModels(
-    reportProgress: (message: string) => void = () => undefined,
+    reportProgress: ModelProgress = () => undefined,
   ): Promise<Record<string, unknown>> {
-    reportProgress('Loading the embedding model; missing files will be downloaded');
+    reportProgress('Loading the embedding model', 'loading the embedding model');
     const embedding = await this.models.embedQuery('Simple Memory model readiness probe');
     const embeddingProfile = await this.models.embeddingProfile();
     if (
@@ -694,12 +702,12 @@ export class MemoryService {
       );
     }
     reportProgress(`Embedding model ready (${String(embedding.length)} dimensions)`);
-    reportProgress('Loading the reranker model; missing files will be downloaded');
+    reportProgress('Loading the reranker model', 'loading the reranker');
     const reranker = await this.models.rerank('memory readiness', [
       'This candidate describes memory readiness.',
     ]);
     reportProgress('Reranker model ready');
-    reportProgress('Verifying model runtime health');
+    reportProgress('Verifying model runtime health', 'verifying model runtime health');
     return {
       health: await this.models.health(),
       embeddingDimensions: embedding.length,

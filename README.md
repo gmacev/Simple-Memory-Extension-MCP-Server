@@ -8,6 +8,8 @@ Use Node.js 22.16 or later in the 22.x series, or Node.js 24 and newer. Configur
 
 The first launch needs internet access to set up private Python and download the models. Text search works while the models load.
 
+Routine updates reuse a successful model check when the worker code, Python environment and model settings are unchanged. The first semantic search can still take a few seconds to load the models into memory. `memory_status` reports the current setup step or retry delay in `modelRuntimeMessage`. A ready runtime can load weights on demand. If you cleared the model cache, run `memoryctl doctor` to test loading both models.
+
 Supported platforms are Windows x64, Linux glibc x64 and ARM64, Intel macOS, and Apple Silicon on macOS 14 or newer.
 
 Restart your MCP client to pick up npm updates. Simple Memory backs up the database before applying migrations.

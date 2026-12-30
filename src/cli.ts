@@ -107,6 +107,9 @@ Usage:
   try {
     if (command === 'doctor') {
       const status = await service.status(false);
+      // Doctor probes directly and never starts the server's background startup loop.
+      delete status.modelRuntime;
+      delete status.modelRuntimeMessage;
       print(
         config.modelsEnabled
           ? {

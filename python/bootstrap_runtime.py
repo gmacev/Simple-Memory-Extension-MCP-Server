@@ -295,11 +295,30 @@ def prune_snapshots(root):
             shutil.rmtree(snapshot)
 
 
+def worker_keys(source):
+    exact = []
+    warmup = []
+    for file in sorted(source.rglob("*.py")):
+        name = file.relative_to(source).as_posix()
+        prefix = name.encode() + b"\0"
+        data = file.read_bytes()
+        exact.append(prefix + data)
+        if name == "simple_memory_models/__init__.py":
+            # Freeze only the release metadata for readiness. Using the last
+            # legacy version preserves its successful warm-up markers in place.
+            data = re.sub(
+                rb'(?m)^__version__ = "[^"\r\n]+"(?=\r?$)',
+                b'__version__ = "6.1.1"',
+                data,
+                count=1,
+            )
+        warmup.append(prefix + data)
+    return digest(*exact), digest(*warmup)
+
+
 def worker_sources(root, pid):
     source = PROJECT / "src"
-    files = sorted(source.rglob("*.py"))
-    contents = [(file.relative_to(source), file.read_bytes()) for file in files]
-    key = digest(*(name.as_posix().encode() + b"\0" + data for name, data in contents))
+    key, warmup_key = worker_keys(source)
     target = root / "workers" / key
     with locked(target.with_suffix(".lock")):
         if not (target / ".ready").is_file():
@@ -312,7 +331,8 @@ def worker_sources(root, pid):
             (source / ".ready").touch()
             source.rename(target)
         register_use(target, pid)
-    return target
+    # Only the exact source path can be used to launch or lease a worker.
+    return target, str(target.with_name(warmup_key))
 
 
 def torch_requirements(packages: list[dict]) -> list[str]:
@@ -399,13 +419,17 @@ def provision(root, pid):
             run([python, "-c", "import torch; print(torch.__version__)"])
             ready.touch()
         register_use(environment, pid)
-    worker = worker_sources(root, pid)
+    worker, warmup_identity = worker_sources(root, pid)
     for current in (environment, worker):
         try:
             prune_unused(current)
         except OSError as error:
             report(f"Could not remove unused model runtime files: {error}")
-    return {"pythonExecutablePath": str(python), "pythonProjectPath": str(worker)}
+    return {
+        "pythonExecutablePath": str(python),
+        "pythonProjectPath": str(worker),
+        "warmupIdentity": warmup_identity,
+    }
 
 
 def without_torch(sync, packages):

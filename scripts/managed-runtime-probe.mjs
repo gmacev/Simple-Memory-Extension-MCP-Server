@@ -4,6 +4,10 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import timers from 'node:timers/promises';
+import { createMemoryService } from '../dist/application/create-service.js';
+import { MemoryService } from '../dist/application/memory-service.js';
+import { loadConfig } from '../dist/config.js';
+import { toolOutputSchemas } from '../dist/mcp/output-schemas.js';
 import { ManagedModelRuntime } from '../dist/models/managed-runtime.js';
 
 async function fixture(t, provision) {
@@ -13,11 +17,15 @@ async function fixture(t, provision) {
   const runtime = new ManagedModelRuntime(config, { warn() {}, info() {} }, provision);
   const controller = new AbortController();
   const backoffs = [];
+  const retries = [];
   t.mock.method(timers, 'setTimeout', async (ms) => {
     if (runtime.status === 'ready') controller.abort();
-    else backoffs.push([ms, runtime.status]);
+    else {
+      backoffs.push([ms, runtime.status]);
+      retries.push(runtime.message);
+    }
   });
-  return { runtime, controller, backoffs };
+  return { runtime, controller, backoffs, retries, config };
 }
 
 test('provision and warm-up failures remain retryable until indexing is ready', async (t) => {
@@ -36,7 +44,7 @@ test('provision and warm-up failures remain retryable until indexing is ready', 
       },
       async upgradeEmbeddingIndex() {
         upgrades++;
-        assert.throws(() => runtime.requireReady(), /preparing/u);
+        assert.throws(() => runtime.requireReady(), /checking the semantic index/u);
       },
       async runModelTasks(signal) {
         assert.equal(signal, controller.signal);
@@ -55,13 +63,152 @@ test('provision and warm-up failures remain retryable until indexing is ready', 
 });
 
 test('exhausted preparation retries report a terminal failure', async (t) => {
-  const { runtime, controller, backoffs } = await fixture(t, async () => {
+  const { runtime, controller, backoffs, retries } = await fixture(t, async () => {
     throw new Error('offline');
   });
   await runtime.run({}, controller.signal);
   assert.equal(backoffs.length, 2);
+  assert.match(retries[0], /Python runtime.*Retrying in 30 seconds/u);
+  assert.match(retries[1], /Python runtime.*Retrying in 60 seconds/u);
   assert.equal(runtime.status, 'failed');
-  assert.throws(() => runtime.requireReady(), /failed/u);
+  assert.throws(() => runtime.requireReady(), /failed after 3 attempts.*Python runtime/u);
+  assert.doesNotMatch(runtime.message, /offline/u);
+});
+
+test('release-only updates reuse readiness but always run the index check and model tasks', async (t) => {
+  const { config, controller } = await fixture(t);
+  const warm = t.mock.fn(async () => {});
+  const upgrade = t.mock.fn(async () => {});
+  const drain = t.mock.fn(async () => {});
+  const service = { warmModels: warm, upgradeEmbeddingIndex: upgrade, runModelTasks: drain };
+  const previous = { pythonExecutablePath: 'python', pythonProjectPath: 'original' };
+  const updated = { ...previous, pythonProjectPath: 'new', warmupIdentity: 'original' };
+  async function launch(paths, settings = {}) {
+    const runtime = new ManagedModelRuntime(
+      { ...config, ...settings },
+      { warn() {}, info() {} },
+      async () => paths,
+    );
+    await runtime.run(service, controller.signal);
+    assert.equal(runtime.status, 'ready');
+    assert.equal(runtime.message, undefined);
+    assert.equal(runtime.worker.pythonProjectPath, paths.pythonProjectPath);
+  }
+  await launch(previous);
+  await launch(updated);
+  assert.equal(warm.mock.callCount(), 1);
+  assert.equal(upgrade.mock.callCount(), 2);
+  assert.equal(drain.mock.callCount(), 2);
+  await launch({ ...updated, warmupIdentity: 'changed-code' });
+  await launch({ ...updated, pythonExecutablePath: 'changed-environment' });
+  await launch(updated, { device: 'cpu' });
+  await launch(updated, { embeddingRevision: 'changed-model' });
+  await launch(updated, { localFilesOnly: true });
+  assert.equal(warm.mock.callCount(), 6);
+  for (const name of ['SENTENCE_TRANSFORMERS_HOME', 'TRANSFORMERS_CACHE']) {
+    const saved = process.env[name];
+    try {
+      process.env[name] = path.join(config.dataDir, name);
+      await launch(updated);
+      await launch(updated);
+    } finally {
+      if (saved === undefined) delete process.env[name];
+      else process.env[name] = saved;
+    }
+  }
+  assert.equal(warm.mock.callCount(), 8);
+});
+
+test('aborted warm-up cannot suppress verification on the next launch', async (t) => {
+  const provision = async () => ({ pythonExecutablePath: 'python', pythonProjectPath: 'project' });
+  const { config, runtime, controller } = await fixture(t, provision);
+  await runtime.run(
+    {
+      async warmModels() {
+        controller.abort();
+      },
+    },
+    controller.signal,
+  );
+  const next = new ManagedModelRuntime(config, { warn() {}, info() {} }, provision);
+  const warmModels = t.mock.fn(async () => {});
+  await next.run(
+    { warmModels, async upgradeEmbeddingIndex() {}, async runModelTasks() {} },
+    new AbortController().signal,
+  );
+  assert.equal(warmModels.mock.callCount(), 1);
+  assert.equal(next.status, 'ready');
+});
+
+test('agents receive safe progress in status and quality search through startup and failure', async (t) => {
+  const { runtime, config, controller } = await fixture(t, async () => ({
+    pythonExecutablePath: 'python',
+    pythonProjectPath: 'project',
+  }));
+  const service = createMemoryService(
+    { ...loadConfig(), ...config, modelsEnabled: true, logLevel: 'error' },
+    { modelRuntime: runtime },
+  );
+  try {
+    const messages = [];
+    const observe = async () => {
+      const status = await service.status(false, { administrative: false, includeDetails: true });
+      toolOutputSchemas.memory_status.parse(status);
+      messages.push(status.modelRuntimeMessage);
+    };
+    await observe();
+    const models = {
+      async embedQuery() {
+        await observe();
+        return [1];
+      },
+      async embeddingProfile() {
+        return { embedding_dimension: 1 };
+      },
+      async rerank() {
+        await observe();
+        return [1];
+      },
+      async health() {
+        await observe();
+        return {};
+      },
+    };
+    const probe = new MemoryService({ embeddingDimension: 1 }, {}, {}, {}, models, {});
+    await runtime.run(
+      {
+        warmModels: probe.warmModels.bind(probe),
+        async upgradeEmbeddingIndex(report) {
+          report('private database details', 'updating the semantic index');
+          await observe();
+          throw new Error('private database error');
+        },
+      },
+      controller.signal,
+    );
+    assert.equal(runtime.status, 'failed');
+    assert.deepEqual(messages, [
+      'Simple Memory is preparing the local Python runtime.',
+      'Simple Memory is loading the embedding model.',
+      'Simple Memory is loading the reranker.',
+      'Simple Memory is verifying model runtime health.',
+      ...Array(3).fill('Simple Memory is updating the semantic index.'),
+    ]);
+    const status = await service.status();
+    assert.match(
+      status.modelRuntimeMessage,
+      /failed after 3 attempts.*updating the semantic index/u,
+    );
+    assert.doesNotMatch(status.modelRuntimeMessage, /private/u);
+    const search = await service.search({ mode: 'quality', query: 'example' });
+    assert.equal(search.degraded, true);
+    assert.equal(
+      search.degradationReason,
+      `Semantic retrieval and reranking unavailable: ${status.modelRuntimeMessage}`,
+    );
+  } finally {
+    await service.close();
+  }
 });
 
 test('concurrent callers share one provision and reuse its result', async (t) => {

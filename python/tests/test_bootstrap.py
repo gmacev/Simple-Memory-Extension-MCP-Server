@@ -75,7 +75,7 @@ class EnvironmentKeyTests(unittest.TestCase):
         with (
             patch.object(bootstrap, "torch_backend", return_value="platform"),
             patch.object(bootstrap, "run", side_effect=fake_run),
-            patch.object(bootstrap, "worker_sources", return_value=self.project),
+            patch.object(bootstrap, "worker_sources", return_value=(self.project, "identity")),
             patch.object(bootstrap, "prune_unused"),
             patch.dict(os.environ, {"SIMPLE_MEMORY_UV": "uv"}),
         ):
@@ -240,6 +240,30 @@ class RadeonTests(unittest.TestCase):
 
 
 class WorkerSnapshotTests(unittest.TestCase):
+    def test_only_release_metadata_is_ignored_for_warmup(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+
+            def publish(version, suffix, extra=b""):
+                project = root / f"snapshot-{os.getpid()}-{suffix}"
+                package = project / "src" / "simple_memory_models"
+                package.mkdir(parents=True)
+                data = f'__version__ = "{version}"\n'.encode() + extra
+                (package / "__init__.py").write_bytes(data)
+                with patch.object(bootstrap, "PROJECT", project):
+                    target, identity = bootstrap.worker_sources(root, os.getpid())
+                installed = target / "simple_memory_models" / "__init__.py"
+                self.assertEqual(installed.read_bytes(), data)
+                return target, identity
+
+            previous, identity = publish("6.1.1", "abcde1")
+            self.assertEqual(identity, str(previous))
+            current, updated = publish("6.1.2", "abcde2")
+            self.assertNotEqual(current, previous)
+            self.assertEqual(identity, updated)
+            _, changed = publish("6.1.3", "abcde3", b"feature = True\n")
+            self.assertNotEqual(identity, changed)
+
     def test_publishes_new_and_changed_workers_through_runtime_alias(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory) / "runtime"
@@ -265,7 +289,8 @@ class WorkerSnapshotTests(unittest.TestCase):
                 content = f"value = {version}\n"
                 (project / "src" / "worker.py").write_text(content)
                 with patch.object(bootstrap, "PROJECT", project):
-                    target = bootstrap.worker_sources(alias, pid)
+                    target, identity = bootstrap.worker_sources(alias, pid)
+                self.assertEqual(str(target), identity)
                 self.assertFalse((project / "src").exists())
                 self.assertTrue((target / ".ready").is_file())
                 self.assertEqual((target / "worker.py").read_text(), content)
@@ -324,12 +349,12 @@ class WorkerSnapshotTests(unittest.TestCase):
                 (snapshot / "src" / "pkg" / "worker.py").write_text("value = 1\n")
 
             with patch.object(bootstrap, "PROJECT", first):
-                target = bootstrap.worker_sources(root, os.getpid())
+                target, _ = bootstrap.worker_sources(root, os.getpid())
             self.assertFalse((first / "src").exists())
             self.assertEqual("value = 1\n", (target / "pkg" / "worker.py").read_text())
             self.assertTrue((target / ".ready").is_file())
             with patch.object(bootstrap, "PROJECT", second):
-                reused = bootstrap.worker_sources(root, os.getpid())
+                reused, _ = bootstrap.worker_sources(root, os.getpid())
             self.assertEqual(target, reused)
             self.assertTrue((second / "src" / "pkg" / "worker.py").is_file())
 

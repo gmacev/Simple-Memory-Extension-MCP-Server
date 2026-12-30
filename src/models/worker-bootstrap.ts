@@ -11,6 +11,7 @@ import { preparePrivatePython } from './python-installer.js';
 const workerPaths = z.object({
   pythonExecutablePath: z.string(),
   pythonProjectPath: z.string(),
+  warmupIdentity: z.string().min(1).optional(),
 });
 export type WorkerPaths = z.infer<typeof workerPaths>;
 

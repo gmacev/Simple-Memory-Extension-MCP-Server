@@ -243,8 +243,10 @@ try {
     const status = await call('memory_status', {}, connected);
     assert.equal(connected.getServerVersion()?.version, pack.version);
     assert.equal(status.vectorAvailable, true);
-    if (models && first)
+    if (models && first) {
       assert.equal(status.modelRuntime, 'preparing', 'first handshake waits for setup');
+      assert.match(status.modelRuntimeMessage, /^Simple Memory is /u);
+    }
     return status;
   }
   const starts = await Promise.allSettled([startClient(), startClient()]);

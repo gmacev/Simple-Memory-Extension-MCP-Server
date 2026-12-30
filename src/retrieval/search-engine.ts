@@ -331,6 +331,7 @@ export class SearchEngine {
     };
     const fused = new Map<string, FusedCandidate>();
     let degraded = false;
+    let semanticFailure: string | undefined;
     let degradationReason: string | undefined;
     const stages: SearchStageTimings = {};
     const exactStarted = performance.now();
@@ -437,7 +438,8 @@ export class SearchEngine {
         addRanking(fused, semanticHits, 'semantic');
       } catch (error) {
         degraded = true;
-        degradationReason = `Semantic retrieval unavailable: ${String(error)}`;
+        semanticFailure = error instanceof Error ? error.message : String(error);
+        degradationReason = `Semantic retrieval unavailable: ${semanticFailure}`;
         this.logger.warn('Search degraded to lexical retrieval', { error: String(error) });
       }
     }
@@ -543,9 +545,14 @@ export class SearchEngine {
         ordered = pruneWeakRerankAlternatives(ordered);
       } catch (error) {
         degraded = true;
-        degradationReason = degradationReason
-          ? `${degradationReason}; reranking unavailable: ${String(error)}`
-          : `Reranking unavailable: ${String(error)}`;
+        const reason = error instanceof Error ? error.message : String(error);
+        if (reason === semanticFailure) {
+          degradationReason = `Semantic retrieval and reranking unavailable: ${reason}`;
+        } else {
+          degradationReason = degradationReason
+            ? `${degradationReason}; reranking unavailable: ${reason}`
+            : `Reranking unavailable: ${reason}`;
+        }
       }
     }
 

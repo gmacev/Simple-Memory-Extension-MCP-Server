@@ -240,6 +240,65 @@ class RadeonTests(unittest.TestCase):
 
 
 class WorkerSnapshotTests(unittest.TestCase):
+    def test_publishes_new_and_changed_workers_through_runtime_alias(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "runtime"
+            root.mkdir()
+            alias = Path(directory) / "alias"
+            if os.name == "nt":
+                subprocess.run(
+                    ["cmd.exe", "/d", "/c", "mklink", "/J", "alias", "runtime"],
+                    cwd=directory,
+                    check=True,
+                    capture_output=True,
+                )
+            else:
+                alias.symlink_to(root, target_is_directory=True)
+            pid = os.getpid()
+            targets = []
+            for version in (1, 2):
+                project = alias / f"snapshot-{pid}-abcde{version}"
+                (project / "src").mkdir(parents=True)
+                project = project.resolve()
+                self.assertNotEqual(project.parent, alias)
+                self.assertTrue(project.parent.samefile(alias))
+                content = f"value = {version}\n"
+                (project / "src" / "worker.py").write_text(content)
+                with patch.object(bootstrap, "PROJECT", project):
+                    target = bootstrap.worker_sources(alias, pid)
+                self.assertFalse((project / "src").exists())
+                self.assertTrue((target / ".ready").is_file())
+                self.assertEqual((target / "worker.py").read_text(), content)
+                targets.append(target)
+            self.assertNotEqual(*targets)
+
+    def test_rejects_snapshot_outside_runtime(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "runtime"
+            root.mkdir()
+            project = Path(directory) / f"snapshot-{os.getpid()}-abcdef"
+            (project / "src").mkdir(parents=True)
+            worker = project / "src" / "worker.py"
+            worker.write_text("value = 1\n")
+            with patch.object(bootstrap, "PROJECT", project), self.assertRaises(ValueError):
+                bootstrap.worker_sources(root, os.getpid())
+            self.assertEqual(worker.read_text(), "value = 1\n")
+            self.assertFalse((project / "src" / ".ready").exists())
+
+    def test_identity_check_error_leaves_snapshot_untouched(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            project = root / f"snapshot-{os.getpid()}-abcdef"
+            (project / "src").mkdir(parents=True)
+            with (
+                patch.object(bootstrap, "PROJECT", project),
+                patch.object(Path, "samefile", side_effect=PermissionError),
+                self.assertRaises(PermissionError),
+            ):
+                bootstrap.worker_sources(root, os.getpid())
+            self.assertTrue((project / "src").is_dir())
+            self.assertFalse((project / "src" / ".ready").exists())
+
     def test_only_expired_snapshots_of_dead_owners_are_removed(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

@@ -304,7 +304,8 @@ def worker_sources(root, pid):
     with locked(target.with_suffix(".lock")):
         if not (target / ".ready").is_file():
             # Only consume the disposable copy created by the Node launcher.
-            if PROJECT.parent != root or not PROJECT.name.startswith("snapshot-"):
+            # Packaged Windows apps can resolve the snapshot through a redirected root.
+            if not PROJECT.name.startswith("snapshot-") or not PROJECT.parent.samefile(root):
                 raise ValueError("Expected a private runtime snapshot")
             if target.exists():  # Incomplete copy left by an older installer.
                 shutil.rmtree(target)

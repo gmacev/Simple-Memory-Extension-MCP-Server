@@ -53,11 +53,28 @@ async function probeLeaseCleanup(databasePath) {
       try {
         delete process.env.SystemRoot;
         await rejects(acquireDatabaseRestoreLease(databasePath), /while Simple Memory is running/);
+        assert(existsSync(marker), 'failed process lookup must preserve the legacy marker');
       } finally {
         if (root) process.env.SystemRoot = root;
       }
     }
-    const restore = await acquireDatabaseRestoreLease(databasePath);
+    // A cold PowerShell startup can exceed the restore guard's lookup timeout.
+    // Retry once only for our own synthetic legacy owner, with the marker intact.
+    const restore = await acquireDatabaseRestoreLease(databasePath).catch((error) => {
+      if (
+        process.platform !== 'win32' ||
+        !error.message.includes(
+          `while Simple Memory is running (active process IDs: ${process.pid})`,
+        ) ||
+        !existsSync(marker)
+      ) {
+        throw error;
+      }
+      console.warn(
+        'Stale legacy marker still blocked restore. Retrying Windows process lookup once.',
+      );
+      return acquireDatabaseRestoreLease(databasePath);
+    });
     await restore.release();
     assert(!existsSync(marker), 'a process started after a legacy marker cannot own it');
   } else {

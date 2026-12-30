@@ -32,7 +32,7 @@ Object.assign(process.env, {
 const config = loadConfig();
 const endpoint = await localEndpoint(config);
 const clients = new Set();
-const hosts = new Set();
+const pendingHosts = new Set();
 async function open(env = {}, mode = 'auto') {
   const transport = new StdioClientTransport({
     command: process.execPath,
@@ -53,7 +53,7 @@ async function open(env = {}, mode = 'auto') {
   }
   const status = () => call('memory_status', { includeDetails: true });
   const pid = (await status()).serverPid;
-  if (pid) hosts.add(pid);
+  if (pid) pendingHosts.add(pid);
   return { client, transport, call, status, pid };
 }
 async function waitExited(pid) {
@@ -61,7 +61,11 @@ async function waitExited(pid) {
     try {
       process.kill(pid, 0);
     } catch (error) {
-      if (error.code === 'ESRCH') return;
+      if (error.code === 'ESRCH') {
+        // A later process can reuse this PID before final cleanup.
+        pendingHosts.delete(pid);
+        return;
+      }
       throw error;
     }
     await delay(50);
@@ -195,16 +199,15 @@ time.sleep(60)
     db.close();
   }
   process.kill(writer.pid, 'SIGKILL');
-  await interrupted;
-  await waitExited(writer.pid);
+  await Promise.all([interrupted, waitExited(writer.pid)]);
   const recovered = await writer.status();
-  hosts.add(recovered.serverPid);
-  assert.notEqual(recovered.serverPid, writer.pid);
+  pendingHosts.add(recovered.serverPid);
   assert.equal((await observer.status()).serverPid, recovered.serverPid);
   assert.equal(recovered.memories.total, 1);
   assert.equal(recovered.runningJobs, 1);
   const [replacement] = await markers();
   assert.ok(replacement?.startsWith(`server-${recovered.serverPid}-`));
+  assert.notEqual(replacement, original);
   assert.deepEqual(await markers(), [replacement]);
   const inspection = new DatabaseSync(env.SIMPLE_MEMORY_DB_PATH, { readOnly: true });
   try {
@@ -226,6 +229,7 @@ time.sleep(60)
 try {
   await checkProvisioningPaths();
   await checkShutdownDuringImports();
+  assert.equal(pendingHosts.size, 0, 'Exited hosts must not be checked again during cleanup');
   const owner = await open();
   assert.ok(owner.pid);
   const peers = await Promise.all(Array.from({ length: 4 }, () => open()));
@@ -284,10 +288,12 @@ try {
   const cache = await open({ XDG_CACHE_HOME: path.join(dir, 'private-cache') });
   assert.ok(cache.pid && cache.pid !== owner.pid);
   await cache.client.close();
+  await waitExited(cache.pid);
   for (const name of ['LD_LIBRARY_PATH', 'DYLD_LIBRARY_PATH']) {
     const isolated = await open({ [name]: dir });
     assert.notEqual(isolated.pid, owner.pid);
     await isolated.client.close();
+    await waitExited(isolated.pid);
   }
   const reader = await open({
     SIMPLE_MEMORY_ACCESS_MODE: 'fixed',
@@ -321,21 +327,28 @@ try {
   const modern = await open();
   assert.equal(modern.pid, failed.pid);
   assert.equal(modern.client.getProtocolEra(), 'modern');
-  const markers = await readdir(`${config.databasePath}.runtime`);
-  assert.ok(markers.some((name) => name.startsWith(`server-${failed.pid}-`)));
+  // Lease names identify host lifetimes even when a restart reuses the same PID.
+  const markerFor = async (pid) => {
+    const markers = await readdir(`${config.databasePath}.runtime`);
+    const marker = markers.find((name) => name.startsWith(`server-${pid}-`));
+    assert.ok(marker, `Missing lease for host ${pid}`);
+    return marker;
+  };
+  const original = await markerFor(failed.pid);
   process.kill(failed.pid, 'SIGKILL');
   await waitExited(failed.pid);
   const restarted = await Promise.all([open(), open()]);
-  assert.notEqual(restarted[0].pid, failed.pid);
+  assert.notEqual(await markerFor(restarted[0].pid), original);
   assert.equal(restarted[0].pid, restarted[1].pid);
   for (const survivor of [failed, modern]) {
     assert.equal((await survivor.status()).serverPid, restarted[0].pid);
     assert.equal((await survivor.call('memory_get', { memoryId: memory.id })).id, memory.id);
   }
   assert.equal((await restarted[1].call('memory_get', { memoryId: memory.id })).id, memory.id);
+  assert.deepEqual(pendingHosts, new Set([other.pid, restarted[0].pid]));
 } finally {
   await Promise.allSettled([...clients].map((c) => c.close()));
-  await Promise.all([...hosts].map(waitExited));
+  await Promise.all([...pendingHosts].map(waitExited));
   await rm(dir, { recursive: true, force: true, maxRetries: 10 });
 }
 console.log('Shared stdio isolation, launcher exit, crash recovery and shutdown passed.');

@@ -311,6 +311,7 @@ try {
       process.platform === 'win32' ? 'Scripts/python.exe' : 'bin/python',
     );
     execFileSync(python, ['-I', 'python/tests/transformers_import_probe.py'], { stdio: 'inherit' });
+    execFileSync(python, ['-I', 'python/tests/reranker_probe.py'], { stdio: 'inherit' });
   }
   if (models && process.platform === 'win32') {
     const installDir = path.join(runtime, 'tools', 'python');

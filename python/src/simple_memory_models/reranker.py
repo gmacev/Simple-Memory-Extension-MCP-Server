@@ -8,6 +8,7 @@ from transformers import AutoConfig, AutoModelForSequenceClassification, PreTrai
 from transformers.utils import cached_file
 
 from .model_cache import TRANSFORMERS_CACHE, has_cached_files
+from .tokenization import rerank_batches
 
 
 class Reranker:
@@ -82,15 +83,20 @@ class Reranker:
                 [pairs[i][1] for i in indices],
                 padding=True,
                 truncation=True,
+                return_attention_mask=True,
                 return_token_type_ids=False,
                 return_tensors="np" if self.onnx else "pt",
             )
-            if self.onnx:
-                feeds = {name: value.astype("int64", copy=False) for name, value in inputs.items()}
-                (output,) = self.session.run(["logits"], feeds)
-                logits = torch.from_numpy(output)
-            else:
-                logits = self.model(**inputs.to(self.device)).logits
-            for index, score in zip(indices, logits.squeeze(-1).sigmoid().tolist(), strict=True):
-                scores[index] = score
+            for group, batch in rerank_batches(indices, inputs):
+                if self.onnx:
+                    feeds = {
+                        name: value.astype("int64", copy=False) for name, value in batch.items()
+                    }
+                    (output,) = self.session.run(["logits"], feeds)
+                    logits = torch.from_numpy(output)
+                else:
+                    tensors = {name: value.to(self.device) for name, value in batch.items()}
+                    logits = self.model(**tensors).logits
+                for index, score in zip(group, logits.squeeze(-1).sigmoid().tolist(), strict=True):
+                    scores[index] = score
         return scores

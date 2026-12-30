@@ -149,6 +149,12 @@ class ModelRuntime:
             return "Apple Metal"
         return "CPU"
 
+    def _uses_default_embedding(self) -> bool:
+        return (
+            self.config.embedding_model == DEFAULT_EMBEDDING_MODEL
+            and self.config.embedding_revision == DEFAULT_EMBEDDING_REVISION
+        )
+
     def _get_embedding(self) -> SentenceTransformer:
         with self._lock:
             if self._embedding is None:
@@ -161,6 +167,12 @@ class ModelRuntime:
                     trust_remote_code=True,
                     local_files_only=self._use_cached_embedding(tokenizer_only=False),
                 )
+                # Counting disables padding and truncation. For the pinned model we can
+                # also release any standalone tokenizer loaded before the first embedding.
+                if self._uses_default_embedding():
+                    tokenizer = self._embedding.tokenizer
+                    if isinstance(tokenizer, PreTrainedTokenizerBase):
+                        self._tokenizer = tokenizer
             return self._embedding
 
     def _get_reranker(self) -> Reranker:
@@ -191,7 +203,7 @@ class ModelRuntime:
             return True
 
         model_id, revision = self.config.embedding_model, self.config.embedding_revision
-        if (model_id, revision) != (DEFAULT_EMBEDDING_MODEL, DEFAULT_EMBEDDING_REVISION):
+        if not self._uses_default_embedding():
             return False
         if tokenizer_only:
             return has_cached_files(

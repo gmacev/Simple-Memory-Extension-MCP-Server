@@ -12,7 +12,10 @@ export async function startServer(config: AppConfig) {
   const modelRuntime = managedModelRuntime(config, logger);
   const startup = new AbortController();
   const startupIndexCutoff = new Date().toISOString();
-  const { service, close: closeService } = await openMemoryService(config, { modelRuntime });
+  const { service, close: closeService } = await openMemoryService(config, {
+    modelRuntime,
+    useSearchWorker: true,
+  });
   let pendingIndexDrain = Promise.resolve();
   const startPendingIndexDrain = (): void => {
     pendingIndexDrain = modelRuntime

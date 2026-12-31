@@ -12,6 +12,8 @@ const checks = [
   [process.execPath, [npmCli, 'run', 'lint']],
   [process.execPath, ['scripts/managed-runtime-probe.mjs']],
   [process.execPath, ['scripts/sqlite-probe.mjs']],
+  [process.execPath, ['scripts/storage-transaction-probe.mjs']],
+  [process.execPath, ['scripts/search-worker-probe.mjs']],
   [process.execPath, ['scripts/protocol-probe.mjs']],
   [process.execPath, ['scripts/shared-stdio-probe.mjs']],
   [process.execPath, ['scripts/stdio-session-probe.mjs']],

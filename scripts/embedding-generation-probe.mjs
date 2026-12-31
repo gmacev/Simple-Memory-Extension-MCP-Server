@@ -190,20 +190,20 @@ async function run() {
     'migration should create a backup',
   );
   deepEqual(
-    store
-      .phraseCandidates('fixture', { spaceIds: ['active-space'] }, 5)
-      .map((hit) => hit.revisionId),
+    (await store.phraseCandidates('fixture', { spaceIds: ['active-space'] }, 5)).map(
+      (hit) => hit.revisionId,
+    ),
     ['active-r2'],
     'phrase candidates must be backfilled for existing memories',
   );
   deepEqual(
-    store
-      .phraseCandidates(
+    (
+      await store.phraseCandidates(
         'fixture',
         { atTime: '2026-01-01T12:00:00.000Z', spaceIds: ['active-space'] },
         5,
       )
-      .map((hit) => hit.revisionId),
+    ).map((hit) => hit.revisionId),
     ['active-r1'],
     'historical lookup must find the backed historical revision',
   );

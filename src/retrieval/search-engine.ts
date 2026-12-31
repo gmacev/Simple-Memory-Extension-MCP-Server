@@ -12,7 +12,8 @@ import type {
 import type { Logger } from '../logger.js';
 import type { ModelReadiness } from '../models/managed-runtime.js';
 import type { ModelClient } from '../models/model-client.js';
-import type { MemoryStore, RankedSegment } from '../storage/memory-store.js';
+import type { RankedSegment } from '../storage/candidate-queries.js';
+import type { MemoryStore } from '../storage/memory-store.js';
 import { passageRef } from './passage-ref.js';
 import { labelIndex, preferredAliases } from './preference-labels.js';
 import { datedExcerpt, queryTimeWindows, recordedSnapshotTime } from './temporal.js';
@@ -27,7 +28,6 @@ interface FusedCandidate {
   rerankSegments: string[];
   exactRankValue?: number;
   score: SearchScoreExplanation;
-  record?: MemorySearchRecord;
 }
 
 const RRF_CONSTANT = 60;
@@ -112,9 +112,9 @@ function addRanking(
   const alreadyAligned = new Set<string>();
   if (source === 'temporal') {
     for (const segment of ranked) {
-      const candidate = candidates.get(segment.memoryId);
+      const candidate = candidates.get(segment.revisionId);
       if (candidate?.path === segment.path && candidate.excerpt === segment.text)
-        alreadyAligned.add(segment.memoryId);
+        alreadyAligned.add(segment.revisionId);
     }
   }
   for (const segment of ranked) {
@@ -129,7 +129,7 @@ function addRanking(
             ? OBSERVED_TIME_BOOST
             : CONTENT_TIME_BOOST
           : 1 / (RRF_CONSTANT + rank);
-    const existing = candidates.get(segment.memoryId);
+    const existing = candidates.get(segment.revisionId);
     if (!existing) {
       const score: SearchScoreExplanation = { fusedScore: contribution };
       if (source === 'exact') score.exactBoost = contribution;
@@ -139,7 +139,7 @@ function addRanking(
         score.temporalRank = rank;
         if (segment.timeMatch) score.timeMatch = segment.timeMatch;
       }
-      candidates.set(segment.memoryId, {
+      candidates.set(segment.revisionId, {
         ...(source === 'lexical' || source === 'semantic' ? { indexedSegment: segment } : {}),
         memoryId: segment.memoryId,
         revisionId: segment.revisionId,
@@ -168,7 +168,7 @@ function addRanking(
     }
     if (source === 'exact' || source === 'temporal') {
       delete existing.indexedSegment;
-      if (source === 'temporal' && alreadyAligned.has(segment.memoryId)) {
+      if (source === 'temporal' && alreadyAligned.has(segment.revisionId)) {
         if (segment.timeMatch)
           existing.excerpt = datedExcerpt(existing.excerpt, segment.timeMatch, EXCERPT_LIMIT);
         continue;
@@ -187,7 +187,6 @@ function addRanking(
           ? datedExcerpt(segment.text, segment.timeMatch, EXCERPT_LIMIT)
           : segment.text;
       existing.path = segment.path;
-      existing.revisionId = segment.revisionId;
       continue;
     }
     const currentRank =
@@ -196,7 +195,6 @@ function addRanking(
       existing.indexedSegment = segment;
       existing.excerpt = segment.text;
       existing.path = segment.path;
-      existing.revisionId = segment.revisionId;
     }
   }
 }
@@ -329,6 +327,7 @@ export class SearchEngine {
       ...(options.atTime ? { atTime: options.atTime } : {}),
       ...(options.validAt ? { validAt: options.validAt } : {}),
     };
+    // Stages can see different commits. Never transfer evidence between revisions.
     const fused = new Map<string, FusedCandidate>();
     let degraded = false;
     let semanticFailure: string | undefined;
@@ -348,8 +347,8 @@ export class SearchEngine {
     // reranking. Keep quality mode and relation expansion on their explicit paths.
     if (fused.size > 0 && mode !== 'quality' && !options.expandRelations) {
       const records = this.store.getMemoriesByRevisionIds(
-        [...fused.values()].map((candidate) => candidate.revisionId),
-        options.atTime,
+        [...fused.keys()],
+        filters,
         options.includeSourceMetadata ?? false,
       );
       const exactResults: SearchResult[] = [...fused.values()]
@@ -409,34 +408,43 @@ export class SearchEngine {
               throw new Error('The active embedding profile changed during search');
             }
             const semanticStarted = performance.now();
-            const candidates = this.store.semanticCandidates(
+            const candidates = await this.store.readCandidates({
+              kind: 'semantic',
               vector,
               filters,
-              this.config.semanticCandidates,
+              limit: this.config.semanticCandidates,
               modelProfileId,
-            );
+            });
+            if (this.modelRuntime && !this.store.acceptsEmbeddingProfile(modelProfileId)) {
+              throw new Error('The active embedding profile changed during search');
+            }
             stages.semanticMs = roundStageMs(performance.now() - semanticStarted);
             return candidates;
-          })();
+          })().then(
+            (hits) => ({ hits }),
+            (error: unknown) => ({ error }),
+          );
 
     if (mode !== 'semantic') {
       const lexicalStarted = performance.now();
-      addRanking(
-        fused,
-        phrase
-          ? this.store.phraseCandidates(options.query, filters, topK)
-          : this.store.lexicalCandidates(options.query, filters, this.config.lexicalCandidates),
-        'lexical',
-      );
+      const hits = await this.store.readCandidates({
+        kind: phrase ? 'phrase' : 'lexical',
+        query: options.query,
+        filters,
+        limit: phrase ? topK : this.config.lexicalCandidates,
+      });
+      addRanking(fused, hits, 'lexical');
       stages.lexicalMs = roundStageMs(performance.now() - lexicalStarted);
     }
 
     let semanticHits: RankedSegment[] | undefined;
     if (semanticCandidates) {
-      try {
-        semanticHits = await semanticCandidates;
+      const result = await semanticCandidates;
+      if ('hits' in result) {
+        semanticHits = result.hits;
         addRanking(fused, semanticHits, 'semantic');
-      } catch (error) {
+      } else {
+        const { error } = result;
         degraded = true;
         semanticFailure = error instanceof Error ? error.message : String(error);
         degradationReason = `Semantic retrieval unavailable: ${semanticFailure}`;
@@ -447,26 +455,28 @@ export class SearchEngine {
     if (windows.length > 0) {
       addRanking(
         fused,
-        this.store.temporalCandidates(
-          options.query,
+        await this.store.readCandidates({
+          kind: 'temporal',
+          query: options.query,
           filters,
           windows,
-          this.config.lexicalCandidates,
-        ),
+          limit: this.config.lexicalCandidates,
+        }),
         'temporal',
       );
     }
     const queryNormalized = options.query.trim().toLocaleLowerCase();
     const recordsByRevisionId = this.store.getMemoriesByRevisionIds(
-      [...fused.values()].map((candidate) => candidate.revisionId),
-      options.atTime,
+      [...fused.keys()],
+      filters,
       options.includeSourceMetadata ?? false,
     );
+    const hydrated = new Map<string, FusedCandidate & { record: MemorySearchRecord }>();
     for (const candidate of fused.values()) {
       const record = recordsByRevisionId.get(candidate.revisionId);
       if (!record) continue;
-      candidate.record = record;
-      const title = candidate.record.revision.title?.toLocaleLowerCase() ?? '';
+      hydrated.set(candidate.memoryId, { ...candidate, record });
+      const title = record.revision.title?.toLocaleLowerCase() ?? '';
       if (title === queryNormalized || title.includes(queryNormalized)) {
         const titleBoost = title === queryNormalized ? 0.04 : 0.02;
         candidate.score.exactBoost = (candidate.score.exactBoost ?? 0) + titleBoost;
@@ -475,7 +485,7 @@ export class SearchEngine {
     }
 
     if (options.expandRelations) {
-      const seeds = [...fused.values()]
+      const seeds = [...hydrated.values()]
         .sort((left, right) => right.score.fusedScore - left.score.fusedScore)
         .slice(0, 10);
       for (const seed of seeds) {
@@ -487,14 +497,14 @@ export class SearchEngine {
         )) {
           const adjacentId =
             link.fromMemoryId === seed.memoryId ? link.toMemoryId : link.fromMemoryId;
-          if (fused.has(adjacentId)) continue;
+          if (hydrated.has(adjacentId)) continue;
           try {
             const record = this.store.getMemory(
               adjacentId,
               options.atTime ? { atTime: options.atTime } : {},
             );
             if (record.state !== 'active') continue;
-            fused.set(adjacentId, {
+            hydrated.set(adjacentId, {
               memoryId: adjacentId,
               revisionId: record.revision.id,
               excerpt: record.revision.searchableText.slice(0, 2_000),
@@ -510,11 +520,9 @@ export class SearchEngine {
       }
     }
 
-    let ordered = [...fused.values()]
-      .filter((candidate): candidate is FusedCandidate & { record: MemorySearchRecord } =>
-        Boolean(candidate.record),
-      )
-      .sort((left, right) => right.score.fusedScore - left.score.fusedScore);
+    let ordered = [...hydrated.values()].sort(
+      (left, right) => right.score.fusedScore - left.score.fusedScore,
+    );
 
     // Keep the existing ranking before pruning. A preference can be useful
     // as a topic hint even if it is too weak to return as primary evidence.

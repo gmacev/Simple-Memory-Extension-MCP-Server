@@ -266,9 +266,10 @@ try {
   };
   const created = await call('memory_create', memory);
   const id = created.id;
-  const lexical = await call('memory_search', { query: 'lighthouse', mode: 'lexical' });
-  assert.equal(lexical.results[0]?.id, id);
+  // With models disabled leave the original host's reader cold until npx upgrades in place.
   if (models) {
+    const lexical = await call('memory_search', { query: 'lighthouse', mode: 'lexical' });
+    assert.equal(lexical.results[0]?.id, id);
     await Promise.all([waitForIndexed(), waitForIndexed(1, concurrentClient)]);
     const privatePython = await readdir(path.join(runtime, 'tools', 'python'));
     const pythonVersion = (await readFile('python/.python-version', 'utf8')).trim();

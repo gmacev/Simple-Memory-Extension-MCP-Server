@@ -177,9 +177,11 @@ async function call(client, name, args = {}) {
   return parsed;
 }
 
-async function expectToolError(client, name, args) {
+async function expectToolError(client, name, args, expected) {
   const response = await rawCall(client, name, args);
   assert(response.isError, `${name} should reject invalid state`);
+  if (expected)
+    assert(expected.test(response.content[0].text), `${name} should report ${expected}`);
 }
 
 async function run() {
@@ -238,8 +240,7 @@ async function run() {
   assert(listedSpace?.name === 'Live probe', 'space list should retain identifying details');
   assert(listedSpace?.createdAt === undefined, 'space list should omit creation timestamps');
 
-  const lease = await call(client, 'memory_create', {
-    waitForIndex: true,
+  const leaseInput = {
     spaceId: 'live-probe',
     title: 'Warehouse lease renewal',
     kind: 'agreement',
@@ -261,7 +262,8 @@ async function run() {
     confidence: 0.95,
     reviewAfter: '2000-01-01T00:00:00.000Z',
     idempotencyKey: 'probe-lease',
-  });
+  };
+  const lease = await call(client, 'memory_create', { ...leaseInput, waitForIndex: true });
   assert(lease.indexStatus === (modelsEnabled ? 'ready' : 'lexical-only'), 'expected index status');
   const originalRecordedAt = lease.recordedAt;
   assert(typeof lease.revisionId === 'string', 'create response should identify the revision');
@@ -311,12 +313,25 @@ async function run() {
   );
 
   const duplicate = await call(client, 'memory_create', {
-    spaceId: 'live-probe',
-    title: 'This title must not replace the original',
-    content: 'Duplicate retry',
-    idempotencyKey: 'probe-lease',
+    ...leaseInput,
+    tags: ['property', ' Operations ', 'property'],
   });
   assert(duplicate.id === lease.id, 'idempotency key must return the original memory');
+  for (const change of [
+    { title: 'Different agreement' },
+    { content: 'Different terms' },
+    { logicalKey: 'different-lease' },
+    { sources: [] },
+    { metadata: { changed: true } },
+    { confidence: 0.5 },
+  ]) {
+    await expectToolError(
+      client,
+      'memory_create',
+      { ...leaseInput, ...change },
+      /idempotency conflict/i,
+    );
+  }
 
   const lexical = await call(client, 'memory_search', {
     query: 'Kaunas warehouse lease',
@@ -537,6 +552,7 @@ async function run() {
   await new Promise((resolve) => setTimeout(resolve, 20));
   const revised = await call(client, 'memory_revise', {
     memoryId: lease.id,
+    actorId: 'editor',
     expectedRevisionId: lease.revisionId,
     mode: 'replace',
     spaceId: 'live-probe',
@@ -1171,6 +1187,18 @@ async function run() {
   client = await connect();
   const persisted = await call(client, 'memory_get', { memoryId: lease.id });
   assert(persisted.revision.revisionNumber === 2, 'memory must survive MCP process restart');
+  assert(persisted.revision.actor === 'editor', 'revision must identify the later editor');
+  const replay = await call(client, 'memory_create', leaseInput);
+  assert(
+    replay.id === lease.id && replay.revisionId === revised.revisionId,
+    'retry must preserve the latest revision',
+  );
+  await expectToolError(
+    client,
+    'memory_create',
+    { ...leaseInput, actorId: 'editor' },
+    /idempotency conflict/i,
+  );
   await client.close();
   activeClient = undefined;
 

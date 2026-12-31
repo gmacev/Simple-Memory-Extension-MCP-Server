@@ -1,4 +1,4 @@
-import type { RankedSegment } from '../storage/memory-store.js';
+import type { RankedSegment } from '../storage/candidate-queries.js';
 
 export function labelIndex(path: string): number | undefined {
   const match = /^\$\/appliesTo\/(\d+)$/u.exec(path);

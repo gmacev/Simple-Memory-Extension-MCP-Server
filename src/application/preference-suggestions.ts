@@ -54,12 +54,14 @@ export async function preferenceSuggestions(
     instructionHash: profile.query_instruction_hash,
   });
   if (!store.acceptsEmbeddingProfile(profileId)) return [];
-  const hits = store.semanticCandidates(
-    document,
-    { spaceIds: [memory.spaceId], kinds: ['user-preference'] },
-    12,
-    profileId,
-  );
+  const hits = await store.readCandidates({
+    kind: 'semantic',
+    vector: document,
+    filters: { spaceIds: [memory.spaceId], kinds: ['user-preference'] },
+    limit: 12,
+    modelProfileId: profileId,
+  });
+  if (signal.aborted) return [];
   const seen = new Set([memory.id]);
   const peers = [];
   for (const hit of hits) {

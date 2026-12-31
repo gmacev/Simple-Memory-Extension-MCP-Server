@@ -48,9 +48,11 @@ export function openDatabase(filename: string, options: { readOnly?: boolean } =
   return db;
 }
 
-export function loadVectorExtension(database: DatabaseSync): void {
+export function loadVectorExtension(database: DatabaseSync, extension?: string): string {
   try {
-    database.loadExtension(vectorExtension ?? sqliteVec.getLoadablePath());
+    const filename = extension ?? vectorExtension ?? sqliteVec.getLoadablePath();
+    database.loadExtension(filename);
+    return filename;
   } finally {
     database.enableLoadExtension(false);
   }

@@ -241,6 +241,11 @@ try {
   });
   const reads = await Promise.all(peers.map((c) => c.call('memory_get', { memoryId: memory.id })));
   assert.ok(reads.every((r) => r.id === memory.id));
+  const searches = await Promise.all(
+    peers.map((peer) => peer.call('memory_search', { query: 'lighthouse', mode: 'lexical' })),
+  );
+  assert.ok(searches.every((r) => r.results[0]?.id === memory.id));
+  assert.equal((await owner.status()).modelWorkerStarts, 0);
   const key = await readTicket(endpoint);
   const invalid = connect(address(endpoint, key));
   await once(invalid, 'connect');

@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { exportJWK, generateKeyPair, SignJWT } from 'jose';
+import { checkConcurrentAccess } from './auth-concurrency.mjs';
 import { checkAuthProperties } from './auth-properties.mjs';
 import { availablePort, launch, stop, waitForListening } from './http-fixture.mjs';
 
@@ -308,6 +309,9 @@ async function scenario(verification, source) {
       const denied = await (await rpc(alice, 'resources/read', params)).json();
       assert.ok(denied.error);
       assert.ok((await (await rpc(bob, 'resources/read', params)).json()).result.contents.length);
+      // Even a caller who can read both spaces must use the memory's actual URI.
+      const wrongSpace = { uri: `memory://spaces/alpha/memories/${b.id}${suffix}` };
+      assert.ok((await (await rpc(admin, 'resources/read', wrongSpace)).json()).error);
     }
     const nobody = await token('nobody');
     assert.deepEqual((await call(nobody, 'space_list')).items, []);
@@ -358,6 +362,7 @@ async function scenario(verification, source) {
       );
     }
     if (verification === 'jwt' && source === 'claim') {
+      await checkConcurrentAccess({ token, rpc, call });
       // jose throttles JWKS refreshes for 30 seconds after fetching keys.
       await rotate('next');
       await delay(30500);

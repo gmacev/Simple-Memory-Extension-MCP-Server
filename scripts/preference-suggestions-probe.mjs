@@ -27,7 +27,7 @@ const store = {
   vectorAvailable: true,
   acceptsEmbeddingProfile: () => true,
   getMemory: (id) => records.get(id),
-  semanticCandidates: (_, filters) => {
+  readCandidates: ({ filters }) => {
     assert.deepEqual(filters, { spaceIds: ['default'], kinds: ['user-preference'] });
     return candidates.map((x) => ({ memoryId: x.id, revisionId: x.id, rankValue: 0 }));
   },

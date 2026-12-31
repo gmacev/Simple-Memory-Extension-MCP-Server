@@ -107,11 +107,20 @@ async function run() {
     });
   });
 
+  let rankedCursor;
+  const ranked = { memoryId: a.id, query: 'marker', maxDepth: 1, limit: 1 };
   await withClient({ 'cross-a': 'write', 'cross-c': 'read' }, async ({ call, error }) => {
     const traversal = await call('memory_traverse', { memoryId: a.id, maxDepth: 1, limit: 2 });
     const ids = traversal.items.map((item) => item.memory.id);
     assert(ids.includes(c.id), 'authorized cross-space destination should be traversable');
     assert(!ids.includes(b.id), 'unauthorized destination should be omitted before pagination');
+    const first = await call('memory_traverse', ranked);
+    rankedCursor = first.nextCursor;
+    assert(first.items[0].memory.id === a.id && rankedCursor, 'root must precede ranked peers');
+    const next = await call('memory_traverse', { ...ranked, cursor: rankedCursor });
+    assert(next.atTime === first.atTime, 'cursor must retain the original snapshot');
+    assert(next.items[0].memory.id === c.id && !next.nextCursor, 'only visible peer remains');
+    await error('memory_traverse', { ...ranked, cursor: rankedCursor, query: 'changed' });
 
     const expanded = await call('memory_search', {
       query: 'cross-space-root-marker',
@@ -135,6 +144,7 @@ async function run() {
   });
 
   await withClient({ 'cross-a': 'write', 'cross-b': 'read' }, async ({ error }) => {
+    await error('memory_traverse', { ...ranked, cursor: rankedCursor });
     const createError = await error('memory_link', {
       fromMemoryId: a.id,
       toMemoryId: b.id,

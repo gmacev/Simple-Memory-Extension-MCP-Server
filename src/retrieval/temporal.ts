@@ -220,30 +220,6 @@ export function datePassages(
   return passages;
 }
 
-export function passageText(
-  segment: TemporalSegment,
-  spans: Array<{ start: number; end: number }>,
-): string {
-  const prefix = `${segment.path}:`;
-  const prefixIndex = segment.text.indexOf(prefix);
-  const prefixEnd = prefixIndex < 0 ? 0 : prefixIndex + prefix.length;
-  const bodyStart = prefixEnd + (/^[ \t]*/u.exec(segment.text.slice(prefixEnd))?.[0].length ?? 0);
-  const merged: Array<{ start: number; end: number }> = [];
-  for (const span of spans.sort((a, b) => a.start - b.start)) {
-    const previous = merged.at(-1);
-    if (previous && span.start <= previous.end) previous.end = Math.max(previous.end, span.end);
-    else merged.push({ ...span });
-  }
-  if (merged.some((span) => span.start === 0 && span.end === segment.text.length))
-    return segment.text;
-  return (
-    segment.text.slice(0, bodyStart) +
-    merged
-      .map((span) => segment.text.slice(Math.max(bodyStart, span.start), span.end))
-      .join('\n…\n')
-  );
-}
-
 function evidenceText(segment: TemporalSegment): string {
   const prefix = `${segment.path}:`;
   const index = segment.text.indexOf(prefix);

@@ -12,6 +12,7 @@ import { MemoryStore } from '../storage/memory-store.js';
 import { MemoryService } from './memory-service.js';
 
 interface ServiceOptions {
+  useSearchWorker?: boolean;
   forwardModelStderr?: boolean;
   modelRuntime?: ManagedModelRuntime | null;
 }
@@ -44,7 +45,7 @@ export function createMemoryService(
   claimOwner: string | null = null,
 ): MemoryService {
   const logger = new Logger(config.logLevel);
-  const store = new MemoryStore(config, logger, claimOwner);
+  const store = new MemoryStore(config, logger, claimOwner, options.useSearchWorker);
   const runtime = options.modelRuntime ?? null;
   const models = new ModelClient(config, logger, options.forwardModelStderr ?? false, runtime);
   const indexer = new Indexer(config, store, models, logger, runtime);

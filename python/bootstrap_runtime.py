@@ -373,6 +373,26 @@ def environment_key(lock: str, backend: str) -> str:
     )
 
 
+def worker_launch_path(python: Path) -> Path:
+    """Avoid repeated app-data redirection on Windows during Python imports."""
+    if not WINDOWS:
+        return python
+    try:
+        environment = python.parent.parent
+        physical = environment.resolve(strict=True)
+        if physical != environment:
+            # A matching launcher alone can be shared by unrelated virtual environments.
+            launcher = python.relative_to(environment)
+            for entry in (launcher, "pyvenv.cfg", "Lib/site-packages"):
+                if not (environment / entry).samefile(physical / entry):
+                    return python
+            return physical / launcher
+    except (OSError, RuntimeError):
+        # Resolution can fail on inaccessible paths or junction loops.
+        pass
+    return python
+
+
 def provision(root, pid):
     try:
         prune_snapshots(root)
@@ -426,7 +446,9 @@ def provision(root, pid):
         except OSError as error:
             report(f"Could not remove unused model runtime files: {error}")
     return {
+        # Preserve the original environment path for the model readiness key.
         "pythonExecutablePath": str(python),
+        "pythonLaunchPath": str(worker_launch_path(python)),
         "pythonProjectPath": str(worker),
         "warmupIdentity": warmup_identity,
     }

@@ -16,7 +16,7 @@ from tempfile import NamedTemporaryFile
 
 MARKER = "\n# Simple Memory startup import patch\n"
 # Review the import and call sites before enabling this for a new wheel version.
-SUPPORTED = {"sentence-transformers": {"5.6.0"}, "transformers": {"4.57.6", "5.14.1"}}
+SUPPORTED = {"sentence-transformers": {"5.6.0"}, "transformers": {"4.57.6", "5.27.1"}}
 
 
 def replace_once(source: str, original: str, replacement: str) -> str:
@@ -54,15 +54,24 @@ def transformer_edits(version: str) -> dict[str, list[tuple[str, str]]]:
             ("    import sys\n", "    import sys\n    from pathlib import Path\n"),
             ("define_import_structure(_file)", "define_import_structure(Path(_file).parent)"),
         ],
-        "generation/candidate_generator.py": [
+    }
+    losses = ("for_object_detection", "deformable_detr", "grounding_dino", "rt_detr")
+    if version == "5.27.1":
+        losses += ("lw_detr", "rf_detr")
+    for name in losses:
+        edits[f"loss/loss_{name}.py"] = []
+
+    # Only the Intel Mac wheel still imports these metrics at module scope.
+    if version == "4.57.6":
+        edits["generation/candidate_generator.py"] = [
             ("if is_sklearn_available():\n    from sklearn.metrics import roc_curve\n\n", ""),
             (
                 "                fpr, tpr, thresholds = roc_curve(",
                 "                from sklearn.metrics import roc_curve\n\n"
                 "                fpr, tpr, thresholds = roc_curve(",
             ),
-        ],
-        "data/metrics/__init__.py": [
+        ]
+        edits["data/metrics/__init__.py"] = [
             (
                 "from ...utils import is_sklearn_available, requires_backends",
                 "from ...utils import requires_backends",
@@ -84,23 +93,6 @@ def transformer_edits(version: str) -> dict[str, list[tuple[str, str]]]:
                 '        return {"mcc": matthews_corrcoef(',
                 "        from sklearn.metrics import "
                 'matthews_corrcoef\n\n        return {"mcc": matthews_corrcoef(',
-            ),
-        ],
-    }
-    if version == "5.14.1":
-        edits["modeling_utils.py"] = [
-            ("from .integrations.finegrained_fp8 import ALL_FP8_EXPERTS_FUNCTIONS\n", ""),
-            (
-                '        base_experts_fns = ["eager"] + list(set(ALL_EXPERTS_FUNCTIONS.keys()) | '
-                "set(ALL_FP8_EXPERTS_FUNCTIONS.keys()))",
-                '        base_experts_fns = ["eager", *ALL_EXPERTS_FUNCTIONS.keys()]\n'
-                "        if applicable_experts not in base_experts_fns:\n"
-                "            from .integrations.finegrained_fp8 import "
-                "ALL_FP8_EXPERTS_FUNCTIONS\n\n"
-                '            base_experts_fns = ["eager"] + list(\n'
-                "                set(ALL_EXPERTS_FUNCTIONS.keys()) | "
-                "set(ALL_FP8_EXPERTS_FUNCTIONS.keys())\n"
-                "            )",
             ),
         ]
     return edits
@@ -161,10 +153,6 @@ def apply(site: Path) -> None:
             planned = SENTENCE_TRANSFORMER_EDITS
         else:
             planned = transformer_edits(version)
-            for name in ("for_object_detection", "deformable_detr", "grounding_dino", "rt_detr"):
-                planned[f"loss/loss_{name}.py"] = []
-            if version == "5.14.1":
-                planned.update({"loss/loss_lw_detr.py": [], "loss/loss_rf_detr.py": []})
 
         updated: dict[str, bytes] = {}
         for relative, edits in planned.items():

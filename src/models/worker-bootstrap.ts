@@ -10,6 +10,7 @@ import { preparePrivatePython } from './python-installer.js';
 
 const workerPaths = z.object({
   pythonExecutablePath: z.string(),
+  pythonLaunchPath: z.string().min(1).optional(),
   pythonProjectPath: z.string(),
   warmupIdentity: z.string().min(1).optional(),
 });

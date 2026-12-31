@@ -90,6 +90,54 @@ class EnvironmentKeyTests(unittest.TestCase):
             self.assertEqual(installed_calls, len(calls))
 
 
+class WorkerLaunchPathTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.env = Path(temp.name).resolve() / "environment"
+        self.python = self.env / "Scripts/python.exe"
+        self.python.parent.mkdir(parents=True)
+        self.python.touch()
+        (self.env / "pyvenv.cfg").touch()
+        (self.env / "Lib/site-packages").mkdir(parents=True)
+
+    @unittest.skipUnless(bootstrap.WINDOWS, "Windows directory junction")
+    def test_junction_launches_same_environment_at_physical_path(self):
+        import _winapi
+
+        alias = self.env.with_name("redirected")
+        _winapi.CreateJunction(str(self.env), str(alias))
+        self.assertEqual(bootstrap.worker_launch_path(alias / "Scripts/python.exe"), self.python)
+
+    def test_unrelated_environment_or_missing_file_keeps_original_path(self):
+        other = self.env.with_name("other")
+        (other / "Scripts").mkdir(parents=True)
+        with (
+            patch.object(bootstrap, "WINDOWS", True),
+            patch.object(Path, "resolve", return_value=other),
+        ):
+            self.assertEqual(bootstrap.worker_launch_path(self.python), self.python)
+            (other / "Scripts/python.exe").hardlink_to(self.python)
+            (other / "pyvenv.cfg").touch()
+            (other / "Lib/site-packages").mkdir(parents=True)
+            self.assertEqual(bootstrap.worker_launch_path(self.python), self.python)
+            (other / "pyvenv.cfg").unlink()
+            (other / "pyvenv.cfg").hardlink_to(self.env / "pyvenv.cfg")
+            self.assertEqual(bootstrap.worker_launch_path(self.python), self.python)
+
+    def test_resolution_failure_is_optional(self):
+        with (
+            patch.object(bootstrap, "WINDOWS", True),
+            patch.object(Path, "resolve", side_effect=OSError),
+        ):
+            self.assertEqual(bootstrap.worker_launch_path(self.python), self.python)
+
+    def test_non_windows_never_resolves_venv_symlinks(self):
+        with patch.object(bootstrap, "WINDOWS", False), patch.object(Path, "resolve") as resolve:
+            self.assertEqual(bootstrap.worker_launch_path(self.python), self.python)
+            resolve.assert_not_called()
+
+
 class TorchSelectionTests(unittest.TestCase):
     def test_platform_pins_are_forwarded_to_uv(self):
         packages = [

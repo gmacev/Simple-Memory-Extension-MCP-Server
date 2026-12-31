@@ -1,4 +1,8 @@
-import { type ChildProcessWithoutNullStreams, spawn } from 'node:child_process';
+import {
+  type ChildProcessWithoutNullStreams,
+  type SpawnOptionsWithoutStdio,
+  spawn,
+} from 'node:child_process';
 import { createInterface, type Interface } from 'node:readline';
 import * as z from 'zod/v4';
 import type { AppConfig } from '../config.js';
@@ -81,8 +85,9 @@ export class ModelWorkerTransport implements InferenceWorkerTransport {
     }
     if (this.process) return this.process;
 
-    const worker = this.runtime?.worker ?? this.config;
-    const child = spawn(worker.pythonExecutablePath, ['-m', 'simple_memory_models.worker'], {
+    const managed = this.runtime?.worker;
+    const worker = managed ?? this.config;
+    const options: SpawnOptionsWithoutStdio = {
       cwd: worker.pythonProjectPath,
       env: {
         ...workerEnvironment(),
@@ -99,7 +104,8 @@ export class ModelWorkerTransport implements InferenceWorkerTransport {
       },
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
-    });
+    };
+    const child = this.launch(options, worker.pythonExecutablePath, managed?.pythonLaunchPath);
     this.stopping = false;
     this.process = child;
     this.actualWorkerPid = null;
@@ -128,6 +134,26 @@ export class ModelWorkerTransport implements InferenceWorkerTransport {
     });
     this.logger.info('Started persistent model worker', { pid: child.pid });
     return child;
+  }
+
+  private launch(options: SpawnOptionsWithoutStdio, original: string, direct?: string) {
+    const args = ['-m', 'simple_memory_models.worker'];
+    if (direct && direct !== original) {
+      const fallback = (error: unknown) =>
+        this.logger.warn('Direct Python launch failed, using original path', {
+          error: String(error),
+        });
+      try {
+        const child = spawn(direct, args, options);
+        // A failed spawn has no PID and reports its error on the next tick.
+        // Never replay a request after a process has actually started.
+        if (child.pid !== undefined) return child;
+        child.once('error', fallback);
+      } catch (error) {
+        fallback(error);
+      }
+    }
+    return spawn(original, args, options);
   }
 
   private handleLine(line: string): void {

@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -9,6 +10,7 @@ import { MemoryService } from '../dist/application/memory-service.js';
 import { loadConfig } from '../dist/config.js';
 import { toolOutputSchemas } from '../dist/mcp/output-schemas.js';
 import { ManagedModelRuntime } from '../dist/models/managed-runtime.js';
+import { ModelWorkerTransport } from '../dist/models/worker-transport.js';
 
 async function fixture(t, provision) {
   const dataDir = await mkdtemp(path.join(tmpdir(), 'simple-memory-retries-'));
@@ -82,7 +84,12 @@ test('release-only updates reuse readiness but always run the index check and mo
   const drain = t.mock.fn(async () => {});
   const service = { warmModels: warm, upgradeEmbeddingIndex: upgrade, runModelTasks: drain };
   const previous = { pythonExecutablePath: 'python', pythonProjectPath: 'original' };
-  const updated = { ...previous, pythonProjectPath: 'new', warmupIdentity: 'original' };
+  const updated = {
+    ...previous,
+    pythonLaunchPath: 'direct-python',
+    pythonProjectPath: 'new',
+    warmupIdentity: 'original',
+  };
   async function launch(paths, settings = {}) {
     const runtime = new ManagedModelRuntime(
       { ...config, ...settings },
@@ -117,6 +124,52 @@ test('release-only updates reuse readiness but always run the index check and mo
     }
   }
   assert.equal(warm.mock.callCount(), 8);
+});
+
+test('managed worker prefers the direct launcher and recovers if it cannot start', async (t) => {
+  const project = await mkdtemp(path.join(tmpdir(), 'simple-memory-launch-'));
+  t.after(() => rm(project, { recursive: true, force: true }));
+  const moduleDir = path.join(project, 'simple_memory_models');
+  await mkdir(moduleDir);
+  await writeFile(path.join(moduleDir, '__init__.py'), '');
+  await writeFile(
+    path.join(moduleDir, 'worker.py'),
+    `import json, sys
+for line in sys.stdin:
+    request = json.loads(line)
+    print(json.dumps({"id": request["id"], "ok": True, "result": request["operation"]}))
+    if request["operation"] == "shutdown":
+        break
+`,
+  );
+  const config = { ...loadConfig(), modelsEnabled: true };
+  const python =
+    process.env.SIMPLE_MEMORY_PROBE_PYTHON?.trim() ||
+    (existsSync(config.pythonExecutablePath)
+      ? config.pythonExecutablePath
+      : process.platform === 'win32'
+        ? 'python'
+        : 'python3');
+  const missing = path.join(project, 'missing-python');
+  for (const [direct, original] of [
+    [python, missing],
+    [missing, python],
+  ]) {
+    const logger = { debug() {}, info() {}, warn() {} };
+    const runtime = new ManagedModelRuntime(config, logger, async () => ({
+      pythonExecutablePath: original,
+      pythonLaunchPath: direct,
+      pythonProjectPath: project,
+    }));
+    await runtime.prepare();
+    const transport = new ModelWorkerTransport(config, logger, false, runtime);
+    try {
+      assert.equal(await transport.dispatch('health'), 'health');
+      assert.equal(transport.processStarts, 1);
+    } finally {
+      await transport.stop();
+    }
+  }
 });
 
 test('aborted warm-up cannot suppress verification on the next launch', async (t) => {

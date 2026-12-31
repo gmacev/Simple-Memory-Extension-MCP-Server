@@ -6,7 +6,7 @@ Local, persistent memory for MCP agents. Store and recall facts, decisions, and 
 
 Use Node.js 22.16 or later in the 22.x series, or Node.js 24 and newer. Configure your MCP client below.
 
-The first launch needs internet access to set up private Python and download the models. Text search works while the models load.
+The first launch needs internet access to set up private Python and download the models. On minimal Linux images, install `ca-certificates` or set `SSL_CERT_FILE` to a trusted CA bundle. Text search works while the models load.
 
 Supported platforms are Windows x64, Linux glibc x64 and ARM64, Intel macOS, and Apple Silicon on macOS 14 or newer.
 
